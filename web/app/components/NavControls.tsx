@@ -4,11 +4,19 @@ type Props = {
   compassRef: RefObject<SVGSVGElement | null>;
   onNorth: () => void; onZoomIn: () => void; onZoomOut: () => void; onHome: () => void; onShot: () => void;
   onTraffic: () => void; traffic: boolean;
+  onSun: () => void; sun: boolean; sunAvailable: boolean;
 };
 
-export function NavControls({ compassRef, onNorth, onZoomIn, onZoomOut, onHome, onShot, onTraffic, traffic }: Props) {
+export function NavControls({ compassRef, onNorth, onZoomIn, onZoomOut, onHome, onShot, onTraffic, traffic, onSun, sun, sunAvailable }: Props) {
   return (
     <div id="nav">
+      <button className={'pill-btn glass' + (sun ? ' on' : '')} onClick={onSun} aria-pressed={sun} disabled={!sunAvailable && !sun}
+        title={sunAvailable ? 'Sun on a roof: yearly sunlight and solar panel estimate' : 'Needs Lantmäteriet laser data (Sweden)'}>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden>
+          <circle cx="12" cy="12" r="4" /><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4" />
+        </svg>
+        <span>Sun</span>
+      </button>
       <button className={'pill-btn glass' + (traffic ? ' on' : '')} onClick={onTraffic} aria-pressed={traffic} title={traffic ? 'Hide traffic' : 'Show traffic'}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
           <path d="M5 17h14v-4.5l-2-5H7l-2 5z" /><path d="M5 12.5h14" /><circle cx="8" cy="17" r="1.6" /><circle cx="16" cy="17" r="1.6" />

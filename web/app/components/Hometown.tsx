@@ -9,6 +9,8 @@ import { Loader, type StepKey, type StepState } from './Loader';
 import { PlaceCard, type Chip } from './PlaceCard';
 import { NavControls } from './NavControls';
 import { TimeControls } from './TimeControls';
+import { SolarPanel, type SolarState } from './SolarPanel';
+import { analyseRoof } from '../lib/map/solar';
 import { SEASONS, now, type Season } from '../lib/map/sun';
 
 type Loaded = { P: LocalProjection; data: OsmData; elev: Elevation | null; img: Imagery | null; laser: LaserTrees | null; surface: Surface | null; R: number; name: string };
@@ -48,6 +50,9 @@ export default function Hometown() {
   const [traffic, setTraffic] = useState(true);
   const [dataMode, setDataMode] = useState<'hd' | 'open'>('hd');
   const [follow, setFollow] = useState<{ name: string; kmh: number } | null>(null);
+  const [solar, setSolar] = useState<SolarState | null>(null);
+  const [sunAvailable, setSunAvailable] = useState(false);
+  const solarId = useRef(0);
   // season and clock: from the link (?season=winter&time=14.5), else a summer day at 13:00; chosen = in the link
   const [time, setTimeState] = useState<{ season: Season; hour: number; chosen: boolean }>(() => {
     const q = new URLSearchParams(location.search), s = q.get('season') as Season | null, h = parseFloat(q.get('time') ?? '');
@@ -65,6 +70,8 @@ export default function Hometown() {
     if (!L || !eng) return;
     const st: BuildStats = eng.build({ ...L, exag: opts.hills, style: opts.style }, animate);
     setPhotoCredit(!!L.img && opts.style !== 'illustrated');
+    setSunAvailable(!!L.surface && !!L.elev?.tm);
+    setSolar(s => s && { state: 'pick' }); // a rebuild clears the painted roof
     setTrees(t => st.treeSource === 'laser'
       ? { state: 'laser', count: st.trees, year: L.laser?.year }
       : { state: measuring || t?.state === 'measuring' ? 'measuring' : 'estimated', count: st.trees });
@@ -159,6 +166,20 @@ export default function Hometown() {
     eng.onUserInteract = hideHint;
     eng.onFollow = (name, kmh) => { setFollow({ name, kmh }); setHint(false); };
     eng.onFollowEnd = () => setFollow(null);
+    eng.onSolarPick = async b => {
+      const id = ++solarId.current, name = b.name || b.kind, ctx = eng.solarCtx;
+      eng.clearSolar();
+      if (!ctx) return;
+      setSolar({ state: 'busy', name, step: 'Reading the roof' });
+      try {
+        const result = await analyseRoof(ctx, b.p, (step, f) => { if (id === solarId.current) setSolar({ state: 'busy', name, step, f }); });
+        if (id !== solarId.current) return;
+        const layout = eng.showSolar(result, b.p);
+        setSolar({ state: 'done', name, result, layout });
+      } catch (e) {
+        if (id === solarId.current) setSolar({ state: 'error', name, error: (e as Error).message });
+      }
+    };
     engineRef.current = eng;
     if (import.meta.env.DEV) (window as unknown as { hometown: MapEngine }).hometown = eng; // debug handle
     const fromHash = decodeURIComponent(location.hash.slice(1));
@@ -169,6 +190,17 @@ export default function Hometown() {
     load(q, 1500, { hills: 2, style: 'hybrid' });
     return () => { eng.dispose(); engineRef.current = null; };
   }, [load, hideHint]);
+
+  // sun mode: small screens keep only the search, the map and the sun panel
+  useEffect(() => { document.body.classList.toggle('sun-mode', !!solar); }, [solar]);
+
+  // Esc leaves sun mode
+  useEffect(() => {
+    if (!solar) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { solarId.current++; engineRef.current?.setSolarMode(false); setSolar(null); } };
+    addEventListener('keydown', onKey);
+    return () => removeEventListener('keydown', onKey);
+  }, [solar]);
 
   // lighting follows the season and clock; the link remembers a chosen time (not while playing)
   useEffect(() => { engineRef.current?.setTime(time.season, time.hour); }, [time]);
@@ -185,6 +217,13 @@ export default function Hometown() {
     const P = loadedRef.current?.P;
     const [lat, lon] = P ? P.unproj(0, 0) : [56, 14];
     setTimeState({ ...now(lat, lon), chosen: true });
+  };
+
+  const setSun = (on: boolean) => {
+    solarId.current++;
+    engineRef.current?.setSolarMode(on);
+    setSolar(on ? { state: 'pick' } : null);
+    if (on) { engineRef.current?.stopFollow(); setHint(false); }
   };
 
   const toggleTraffic = () => { const on = !traffic; setTraffic(on); engineRef.current?.setTraffic(on); };
@@ -264,7 +303,9 @@ export default function Hometown() {
         onShot={saveImage}
         onTraffic={toggleTraffic}
         traffic={traffic}
+        onSun={() => setSun(!solar)} sun={!!solar} sunAvailable={sunAvailable}
       />
+      {solar && <SolarPanel s={solar} onClose={() => setSun(false)} />}
 
       <div id="attrib">
         © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors

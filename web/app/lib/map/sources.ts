@@ -5,7 +5,9 @@ import { decodePng } from './png';
 
 export type BBox = { s: number; w: number; n: number; e: number };
 /** Elevation sampler in meters above sea level. */
-export type Elevation = { at: (lat: number, lon: number) => number; source: 'lantmateriet' | 'terrarium'; resolution: number };
+export type Elevation = { at: (lat: number, lon: number) => number; source: 'lantmateriet' | 'terrarium'; resolution: number; tm?: TMGrid<Float32Array> };
+/** A raw grid in SWEREF 99 TM metres: cell (0, 0) is the north-west corner, `res` metres per cell. */
+export type TMGrid<T> = { data: T; minE: number; maxN: number; res: number; W: number; H: number };
 export type Imagery = { cv: HTMLCanvasElement; px: (lat: number, lon: number) => [number, number] };
 
 /**
@@ -108,8 +110,8 @@ async function stitchTiles(b: BBox, z: number, url: (z: number, x: number, y: nu
 
 /** Global Terrarium tiles (AWS open data, ~30 m source resolution in Sweden). */
 // Decoded from the PNG bytes, not through a canvas: canvas reads can carry anti-fingerprinting noise (see png.ts).
-export async function fetchTerrarium(b: BBox): Promise<Elevation> {
-  const z = 14, { tx, ty } = tileMath(z);
+export async function fetchTerrarium(b: BBox, z = 14): Promise<Elevation> {
+  const { tx, ty } = tileMath(z);
   const x0 = Math.floor(tx(b.w)), x1 = Math.floor(tx(b.e)), y0 = Math.floor(ty(b.n)), y1 = Math.floor(ty(b.s));
   const W = (x1 - x0 + 1) * 256, H = (y1 - y0 + 1) * 256, h = new Float32Array(W * H);
   const jobs: Promise<void>[] = [];
@@ -139,7 +141,7 @@ function bilinear({ data, W, H }: Grid, fx: number, fy: number) {
   return (at(i, j) * (1 - u) + at(i + 1, j) * u) * (1 - v) + (at(i, j + 1) * (1 - u) + at(i + 1, j + 1) * u) * v;
 }
 
-const SWEREF99TM = '+proj=utm +zone=33 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs';
+export const SWEREF99TM = '+proj=utm +zone=33 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs';
 
 /** Lantmäteriet Markhöjdmodell (1 m DTM, Sweden only), read and cached server-side by /api/lm/dtm. */
 export async function fetchLantmaterietDTM(b: BBox, R: number): Promise<Elevation> {
@@ -155,7 +157,7 @@ export async function fetchLantmaterietDTM(b: BBox, R: number): Promise<Elevatio
   const grid = { data: new Float32Array(await r.arrayBuffer()), W: info.W, H: info.H };
   const toTM = proj4('EPSG:4326', SWEREF99TM);
   return {
-    source: 'lantmateriet', resolution: info.res,
+    source: 'lantmateriet', resolution: info.res, tm: { ...info, data: grid.data },
     at: (lat, lon) => {
       const [E, N] = toTM.forward([lon, lat]);
       return bilinear(grid, (E - info.minE) / info.res - 0.5, (info.maxN - N) / info.res - 0.5);
@@ -183,8 +185,9 @@ export async function fetchLaserTrees(b: BBox): Promise<LaserTrees> {
   return { trees: j.trees, year: j.year };
 }
 
-/** Height above ground (m) from the laser data, for measuring roofs. Nearest 1 m cell. */
-export type Surface = { at: (lat: number, lon: number) => number };
+/** Height above ground (m) from the laser data, for measuring roofs. Nearest 1 m cell. `grid` is the raw
+ * data (Uint16 centimetres), `toTM` turns [lon, lat] into SWEREF 99 TM [E, N]. */
+export type Surface = { at: (lat: number, lon: number) => number; grid: TMGrid<Uint16Array>; toTM: (lonLat: [number, number]) => [number, number] };
 
 export async function fetchSurface(b: BBox): Promise<Surface> {
   if (!(await lmStatus())?.lantmateriet) throw new Error('Lantmäteriet not available');
@@ -197,6 +200,7 @@ export async function fetchSurface(b: BBox): Promise<Surface> {
   const data = new Uint16Array(await r.arrayBuffer());
   const toTM = proj4('EPSG:4326', SWEREF99TM);
   return {
+    grid: { ...g, data }, toTM: ll => toTM.forward(ll) as [number, number],
     at: (lat, lon) => {
       const [E, N] = toTM.forward([lon, lat]);
       const x = Math.floor((E - g.minE) / g.res), y = Math.floor((g.maxN - N) / g.res);

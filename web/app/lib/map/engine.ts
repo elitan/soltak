@@ -10,6 +10,8 @@ import { Railway, type RailWay, type Train } from './rail';
 import { Post, SkyDome, fitShadow, groundMaterial, skyDirection } from './look';
 import { nightUniforms, seasonalGround, seasonalRoof, setSeason } from './season';
 import { instant, sunPosition, type Season } from './sun';
+import { heat, type SolarCtx, type SolarResult } from './solar';
+import { PANEL, PANEL_AREA, layoutPanels, type Rect } from './panels';
 import { Water } from './water';
 import { Forest, type TreeSpec } from './forest';
 import { Props } from './props';
@@ -113,6 +115,44 @@ function wallFor(roof: THREE.Color | null, kind: 'house' | 'barn' | 'church', ar
               : pick(['#a8452e', '#9c3a26', '#f4f1ea', '#ddd6c8', '#efe3bf']);
 }
 
+export type PanelLayout = { panels: number; kwp: number; kwh: number };
+
+let panelTex: THREE.Texture | null = null;
+/** A solar panel's face: dark blue cells in a 6 × 10 grid, thin light lines, a silver frame. */
+function panelTexture() {
+  if (panelTex) return panelTex;
+  const W = 120, H = 182, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d')!;
+  g.fillStyle = '#c9ced4'; g.fillRect(0, 0, W, H);
+  g.fillStyle = '#16233f'; g.fillRect(4, 4, W - 8, H - 8);
+  g.strokeStyle = 'rgba(160,180,215,.35)'; g.lineWidth = 1;
+  for (let i = 1; i < 6; i++) { const x = 4 + (W - 8) * i / 6; g.beginPath(); g.moveTo(x, 4); g.lineTo(x, H - 4); g.stroke(); }
+  for (let j = 1; j < 10; j++) { const y = 4 + (H - 8) * j / 10; g.beginPath(); g.moveTo(4, y); g.lineTo(W - 4, y); g.stroke(); }
+  panelTex = new THREE.CanvasTexture(cv);
+  panelTex.colorSpace = THREE.SRGBColorSpace;
+  panelTex.anisotropy = 4;
+  return panelTex;
+}
+
+/** All panels of a roof in one mesh, slightly above the roof. */
+function panelMesh(panels: { corners: THREE.Vector3[]; n: THREE.Vector3; sideways: boolean }[]) {
+  const pos: number[] = [], uv: number[] = [], lift = 0.14;
+  for (const { corners: c, n, sideways } of panels) {
+    const q = c.map(v => v.clone().addScaledVector(n, lift));
+    // texture upright: u across the short side
+    const t = sideways ? [[0, 1], [0, 0], [1, 0], [1, 1]] : [[0, 0], [1, 0], [1, 1], [0, 1]];
+    for (const i of [0, 1, 2, 0, 2, 3]) { pos.push(q[i].x, q[i].y, q[i].z); uv.push(t[i][0], t[i][1]); }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: panelTexture(), metalness: 0.35, roughness: 0.28, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }));
+  m.castShadow = true;
+  m.renderOrder = 6;
+  return m;
+}
+
 export class MapEngine {
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -123,12 +163,22 @@ export class MapEngine {
   private fly: { from: THREE.Vector3; fromT: THREE.Vector3; pos: THREE.Vector3; target: THREE.Vector3; t0: number; ms: number } | null = null;
   private H: (x: number, y: number) => number = () => 0;
   private R = 1000;
-  private named = { buildings: [] as (Named & { p: Poly })[], roads: [] as (Named & { pts: XY[]; w: number })[], areas: [] as (Named & { polys: Poly[]; water: boolean })[] };
+  private named = { buildings: [] as (Named & { p: Poly; hi: number })[], roads: [] as (Named & { pts: XY[]; w: number })[], areas: [] as (Named & { polys: Poly[]; water: boolean })[] };
   private labels: Label[] = [];
   private homeView: { pos: THREE.Vector3; target: THREE.Vector3 } | null = null;
   private tipRaf = 0;
   private disposed = false;
   onUserInteract?: () => void;
+  /** In sun mode a click on a building reports it here instead of following traffic. */
+  onSolarPick?: (b: { p: Poly; name: string; kind: string }) => void;
+  private solarMode = false;
+  private solarMesh: THREE.Group | null = null;
+  private hover: { p: Poly; group: THREE.Group } | null = null;
+  private buildingMeshes: THREE.Mesh[] = [];
+  private roofMesh: THREE.Mesh | null = null;
+  private roofRanges = new Map<Poly, [number, number][]>();
+  /** What the roof calculation needs from the last build. */
+  solarCtx: SolarCtx | null = null;
   private lastNow = 0;
   private frameNo = 0;
   private traffic: Traffic | null = null;
@@ -353,6 +403,11 @@ export class MapEngine {
     });
     this.scene.remove(this.world);
     this.world = null;
+    this.solarMesh = null;
+    this.hover = null;
+    this.buildingMeshes = [];
+    this.roofMesh = null;
+    this.roofRanges = new Map();
     this.forest?.dispose();
     this.forest = null;
     this.treeCtx = null;
@@ -382,6 +437,7 @@ export class MapEngine {
     const H = this.H = elev ? (x: number, y: number) => (elev.at(...P.unproj(x, y)) - base) * exag : () => 0;
     this.R = R;
     this.place = P.unproj(0, 0) as [number, number];
+    this.solarCtx = { P, elev, surface: surface ?? null };
     this.lightDirty = true;
 
     // short tunnels under roads are underpasses: drawn on the surface, with a deck carrying the road above
@@ -417,6 +473,7 @@ export class MapEngine {
     world.add(this.skirt(H, R, seg, minY - 30));
 
     // buildings (sunk below the lowest footprint point), named things, places
+    const roofOwner: Poly[] = []; // the building each roof part belongs to
     const wallGeos: THREE.BufferGeometry[] = [], plinthGeos: THREE.BufferGeometry[] = [], roofGeos: THREE.BufferGeometry[] = [], details = new HouseDetails(), treePts: XY[] = [], places: { name: string; xy: XY }[] = [];
     const named: typeof this.named = { buildings: [], roads: [], areas: [] };
     let buildingCount = 0, roofsMeasured = 0;
@@ -477,7 +534,7 @@ export class MapEngine {
               const spireGeo = new THREE.ConeGeometry(side * 0.72, spire, 4).rotateY(box.angle + Math.PI / 4).translate(tx, hi + shaft + spire / 2, -ty);
               parts.push(paint(shaftGeo, wall, wall), paint(spireGeo, '#3f4a47', '#3f4a47'));
             }
-            for (const g of parts) { const sp = splitFacing(g); wallGeos.push(sp.walls); roofGeos.push(sp.roofs); g.dispose(); }
+            for (const g of parts) { const sp = splitFacing(g); wallGeos.push(sp.walls); roofGeos.push(sp.roofs); roofOwner.push(p); g.dispose(); }
             // windows, a front door, and a chimney on most pitched house roofs
             const b = t.building, lv = parseFloat(t['building:levels']);
             const kind = church ? 'church' : /barn|farm_auxiliary|stable|cowshed/.test(b) ? 'barn'
@@ -495,7 +552,7 @@ export class MapEngine {
             buildingCount++;
           } catch { /* degenerate footprint */ }
           named.buildings.push({
-            p, name: t.name || (t['addr:street'] ? `${t['addr:street']} ${t['addr:housenumber'] || ''}`.trim() : ''),
+            p, hi, name: t.name || (t['addr:street'] ? `${t['addr:street']} ${t['addr:housenumber'] || ''}`.trim() : ''),
             kind: t.building === 'yes' ? (t.amenity ? pretty(t.amenity) : 'Building') : pretty(t.building),
           });
         }
@@ -536,9 +593,20 @@ export class MapEngine {
       const m = new THREE.Mesh(mergeGeometries(geos), mat);
       m.castShadow = m.receiveShadow = true;
       world.add(m);
+      this.buildingMeshes.push(m);
     };
+    this.buildingMeshes = [];
     addBuildingMesh(wallGeos, wallTexture(), 0.85);
+    // where each building's roof sits in the merged roof mesh (vertex ranges), to colour exactly its roof
+    this.roofRanges = new Map();
+    for (let i = 0, at = 0; i < roofGeos.length; i++) {
+      const n = roofGeos[i].attributes.position.count, own = roofOwner[i];
+      if (!this.roofRanges.has(own)) this.roofRanges.set(own, []);
+      this.roofRanges.get(own)!.push([at, at + n]);
+      at += n;
+    }
     addBuildingMesh(roofGeos, roofTexture(), 0.75, true);
+    this.roofMesh = this.buildingMeshes[this.buildingMeshes.length - 1] ?? null;
     if (plinthGeos.length) {
       const m = new THREE.Mesh(mergeGeometries(plinthGeos.map(g => { g.deleteAttribute('uv'); return g; })), new THREE.MeshStandardMaterial({ color: '#77736c', roughness: 0.95 }));
       m.castShadow = m.receiveShadow = true;
@@ -956,6 +1024,11 @@ export class MapEngine {
   private onClick = (e: PointerEvent) => {
     const d = this.downAt; this.downAt = null;
     if (!d || e.button !== 0 || Math.hypot(e.clientX - d[0], e.clientY - d[1]) > 6) return;
+    if (this.solarMode) {
+      const b = this.buildingAt(e);
+      if (b) { this.setHover(null); this.flyToBuilding(b.p); this.onSolarPick?.({ p: b.p, name: b.name, kind: b.kind }); }
+      return;
+    }
     const v = this.vehicleAt(e);
     if (v) this.startFollow(v);
     else {
@@ -968,6 +1041,214 @@ export class MapEngine {
       }
     }
   };
+
+  // ---------- sun on roofs ----------
+
+  /** Sun mode: clicks pick buildings (crosshair cursor) instead of following traffic. */
+  setSolarMode(on: boolean) {
+    this.solarMode = on;
+    this.renderer.domElement.style.cursor = on ? 'crosshair' : '';
+    this.hideTip();
+    if (!on) { this.clearSolar(); this.setHover(null); }
+  }
+
+  /** The roof faces of one building (scene coordinates, 9 numbers per triangle). */
+  private ownRoof(p: Poly) {
+    const tris: number[] = [], pa = this.roofMesh?.geometry.attributes.position;
+    if (!pa) return tris;
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3();
+    for (const [from, to] of this.roofRanges.get(p) ?? []) for (let i = from; i + 2 < to; i += 3) {
+      a.fromBufferAttribute(pa, i); b.fromBufferAttribute(pa, i + 1); c.fromBufferAttribute(pa, i + 2);
+      if (e1.subVectors(c, b).cross(e2.subVectors(a, b)).normalize().y < 0.15) continue;
+      tris.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+    }
+    return tris;
+  }
+
+  /** In sun mode, the roof under the pointer lights up. */
+  private setHover(p: Poly | null) {
+    if (this.hover?.p === p) return;
+    if (this.hover) {
+      this.hover.group.removeFromParent();
+      this.hover.group.traverse(o => { const m = o as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material | undefined)?.dispose(); });
+      this.hover = null;
+    }
+    if (!p || !this.world) return;
+    const tris = this.ownRoof(p);
+    if (!tris.length) return;
+    const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(tris, 3));
+    geo.computeVertexNormals(); // the ambient-occlusion pass needs normals
+    const n = geo.attributes.normal, pa = geo.attributes.position;
+    for (let i = 0; i < pa.count; i++) pa.setXYZ(i, pa.getX(i) + n.getX(i) * 0.08, pa.getY(i) + n.getY(i) * 0.08, pa.getZ(i) + n.getZ(i) * 0.08);
+    const glow = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: '#ffd24a', side: THREE.DoubleSide, transparent: true, opacity: 0.55, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+    glow.renderOrder = 6;
+    const group = new THREE.Group().add(glow);
+    this.world.add(group);
+    this.hover = { p, group };
+  }
+
+  /** Bring a building into view from above, keeping the direction the camera looks from. */
+  private flyToBuilding(p: Poly) {
+    const xs = p.outer.map(q => q[0]), ys = p.outer.map(q => q[1]);
+    const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+    const size = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+    const b = this.named.buildings.find(x => x.p === p), target = new THREE.Vector3(cx, (b?.hi ?? this.H(cx, cy)) + 4, -cy);
+    const sph = new THREE.Spherical().setFromVector3(this.camera.position.clone().sub(this.controls.target));
+    sph.radius = THREE.MathUtils.clamp(size * 2.6, 38, 160);
+    sph.phi = THREE.MathUtils.clamp(sph.phi, 0.45, 0.95); // look down on the roof: 35–65° above the horizon
+    this.flyTo(target.clone().add(new THREE.Vector3().setFromSpherical(sph)), target, 1100);
+  }
+
+  /** The building under the pointer: the first wall or roof hit, else the footprint under the ground point. */
+  private buildingAt(e: PointerEvent) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.ndc.set((e.clientX - rect.left) / rect.width * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+    this.ray.setFromCamera(this.ndc, this.camera);
+    const hit = this.ray.intersectObjects(this.buildingMeshes, false)[0];
+    const xy: XY | null = hit ? [hit.point.x, -hit.point.z] : this.groundAt(e);
+    if (!xy) return null;
+    const [x, y] = xy;
+    let best: (typeof this.named.buildings)[number] | null = null, bd = hit ? 1.5 : 0.01;
+    for (const b of this.named.buildings) {
+      if (inPoly(x, y, b.p)) return b;
+      const d = segDist(x, y, b.p.outer);
+      if (d < bd) { bd = d; best = b; }
+    }
+    return best;
+  }
+
+  /**
+   * Paint the modelled roof by yearly sunlight (kWh/m²): each roof side of the drawn building gets one colour,
+   * the mean of the laser cells that land on it. The map's footprint and roof model can differ from the real
+   * roof (offset, turned), so per-cell colours would cut across the drawn sides; one colour per side reads clearly.
+   */
+  showSolar(r: SolarResult, p: Poly): PanelLayout | null {
+    this.clearSolar();
+    if (!this.world) return null;
+    const tris = this.ownRoof(p);
+    if (!tris.length) return null;
+    // roof sides: faces in the same plane
+    const nT = tris.length / 9, side = new Int32Array(nT), sides: { n: THREE.Vector3; d: number; sum: number; cnt: number }[] = [];
+    const a = new THREE.Vector3(), b2 = new THREE.Vector3(), c = new THREE.Vector3(), e1 = new THREE.Vector3(), e2 = new THREE.Vector3();
+    for (let t = 0; t < nT; t++) {
+      a.fromArray(tris, t * 9); b2.fromArray(tris, t * 9 + 3); c.fromArray(tris, t * 9 + 6);
+      const nrm = e1.subVectors(c, b2).cross(e2.subVectors(a, b2)).normalize().clone();
+      if (nrm.y < 0) nrm.negate();
+      const d = nrm.dot(a);
+      let k = sides.findIndex(sd => sd.n.dot(nrm) > 0.995 && Math.abs(sd.d - d) < 0.4);
+      if (k < 0) { k = sides.length; sides.push({ n: nrm, d, sum: 0, cnt: 0 }); }
+      side[t] = k;
+    }
+    // which side each laser cell lands on, from straight above
+    const shell = new THREE.Mesh(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(tris, 3)), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+    const down = new THREE.Raycaster(), from = new THREE.Vector3(), DOWN = new THREE.Vector3(0, -1, 0);
+    for (const q of r.quads) {
+      const x = q.corners.reduce((s, v) => s + v[0], 0) / 4, y = q.corners.reduce((s, v) => s + v[1], 0) / 4;
+      from.set(x, 1e4, -y); down.set(from, DOWN);
+      const hit = down.intersectObject(shell, false)[0];
+      if (hit?.faceIndex == null) continue;
+      const sd = sides[side[hit.faceIndex]];
+      sd.sum += q.kwh; sd.cnt++;
+    }
+    // a side no cell landed on (overhangs, a footprint bigger than the house): the real roof side facing the same way
+    const facetN = r.facets.map(f => {
+      const az = f.azimuth * Math.PI / 180, ti = f.tilt * Math.PI / 180;
+      return new THREE.Vector3(Math.sin(az) * Math.sin(ti), Math.cos(ti), -Math.cos(az) * Math.sin(ti));
+    });
+    const kwhOf = sides.map(sd => {
+      if (sd.cnt >= 3) return sd.sum / sd.cnt;
+      let best = -2, v = NaN;
+      r.facets.forEach((f, i) => { const dot = facetN[i].dot(sd.n); if (f.cells > 0 && dot > best) { best = dot; v = f.kwhM2; } });
+      return v;
+    });
+    // one mesh per side, plain colour (a little darker the steeper it is, so neighbouring sides stay apart)
+    const group = new THREE.Group(), lift = 0.1;
+    sides.forEach((sd, k) => {
+      const pos: number[] = [];
+      for (let t = 0; t < nT; t++) if (side[t] === k) for (let v = 0; v < 9; v += 3) {
+        pos.push(tris[t * 9 + v] + sd.n.x * lift, tris[t * 9 + v + 1] + sd.n.y * lift, tris[t * 9 + v + 2] + sd.n.z * lift);
+      }
+      const kwh = kwhOf[k], [r0, g0, b0] = Number.isFinite(kwh) ? heat(kwh) : [0.6, 0.6, 0.6], shade = 0.8 + 0.2 * sd.n.y;
+      // normals too: the ambient-occlusion pass reads them, and turns a mesh without them black
+      const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: new THREE.Color(r0 * shade, g0 * shade, b0 * shade), side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+      mesh.renderOrder = 5;
+      group.add(mesh);
+    });
+
+    // solar panels on each side, where they fit and get enough sun
+    const cells = new Map<string, number[]>(); // 1 m buckets of laser cell centres: [x, y, kWh, ...]
+    for (const q of r.quads) {
+      const x = q.corners.reduce((s, v) => s + v[0], 0) / 4, y = q.corners.reduce((s, v) => s + v[1], 0) / 4, key = `${Math.floor(x)},${Math.floor(y)}`;
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key)!.push(x, y, q.kwh);
+    }
+    const kwhAt = (x: number, y: number) => {
+      let best = NaN, bd = 0.75;
+      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+        const list = cells.get(`${Math.floor(x) + i},${Math.floor(y) + j}`);
+        if (list) for (let k = 0; k < list.length; k += 3) { const d = Math.hypot(list[k] - x, list[k + 1] - y); if (d < bd) { bd = d; best = list[k + 2]; } }
+      }
+      return best;
+    };
+    // the footprint's longest edge: how panels line up on a flat roof
+    let along = new THREE.Vector3(1, 0, 0), longest = 0;
+    for (let i = 0; i < p.outer.length; i++) {
+      const [x0, y0] = p.outer[i], [x1, y1] = p.outer[(i + 1) % p.outer.length], l = Math.hypot(x1 - x0, y1 - y0);
+      if (l > longest) { longest = l; along = new THREE.Vector3(x1 - x0, 0, -(y1 - y0)).normalize(); }
+    }
+    const panels: { corners: THREE.Vector3[]; n: THREE.Vector3; sideways: boolean }[] = [];
+    let kwhTotal = 0;
+    sides.forEach((sd, k) => {
+      // plane frame: V up the slope (along the long edge on a flat roof), U across it
+      const V = UP.clone().addScaledVector(sd.n, -sd.n.dot(UP));
+      if (V.length() < 0.05) V.copy(along).addScaledVector(sd.n, -sd.n.dot(along));
+      V.normalize();
+      const U = new THREE.Vector3().crossVectors(V, sd.n).normalize();
+      const O = new THREE.Vector3();
+      const flat: number[][] = [];
+      for (let t = 0; t < nT; t++) if (side[t] === k) {
+        if (!flat.length) O.fromArray(tris, t * 9);
+        const tri: number[] = [];
+        for (let v = 0; v < 9; v += 3) { a.fromArray(tris, t * 9 + v).sub(O); tri.push(a.dot(U), a.dot(V)); }
+        flat.push(tri);
+      }
+      const at = (u: number, v: number) => O.clone().addScaledVector(U, u).addScaledVector(V, v);
+      const yieldOf = (rc: Rect) => {
+        let sum = 0, cnt = 0;
+        for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+          const q = at(rc.u + rc.w * (i + 0.5) / 3, rc.v + rc.h * (j + 0.5) / 3), kw = kwhAt(q.x, -q.z);
+          if (Number.isFinite(kw)) { sum += kw; cnt++; }
+        }
+        return cnt >= 3 ? sum / cnt : kwhOf[k];
+      };
+      const ok = (rc: Rect) => {
+        // not under another part of the roof: from above, the first roof hit is this side, at this height
+        const c3 = at(rc.u + rc.w / 2, rc.v + rc.h / 2);
+        from.set(c3.x, 1e4, c3.z); down.set(from, DOWN);
+        const hit = down.intersectObject(shell, false)[0];
+        if (hit?.faceIndex == null || side[hit.faceIndex] !== k || Math.abs(hit.point.y - c3.y) > 0.3) return false;
+        return yieldOf(rc) >= PANEL.minShare * r.ideal;
+      };
+      for (const rc of layoutPanels(flat, ok)) {
+        kwhTotal += yieldOf(rc) * PANEL_AREA * PANEL.efficiency * (1 - PANEL.losses);
+        panels.push({ corners: [at(rc.u, rc.v), at(rc.u + rc.w, rc.v), at(rc.u + rc.w, rc.v + rc.h), at(rc.u, rc.v + rc.h)], n: sd.n, sideways: rc.w > rc.h });
+      }
+    });
+    shell.geometry.dispose(); (shell.material as THREE.Material).dispose();
+    if (panels.length) group.add(panelMesh(panels));
+    this.world.add(group);
+    this.solarMesh = group;
+    return { panels: panels.length, kwp: panels.length * PANEL.watts / 1000, kwh: kwhTotal };
+  }
+
+  clearSolar() {
+    if (!this.solarMesh) return;
+    this.solarMesh.removeFromParent();
+    this.solarMesh.traverse(o => { const m = o as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material | undefined)?.dispose(); });
+    this.solarMesh = null;
+  }
 
   // ---------- touch twist ----------
 
@@ -1220,14 +1501,23 @@ export class MapEngine {
     if (e.buttons) return this.hideTip();
     if (e.pointerType === 'touch') return;
     clearTimeout(this.tipTimer);
+    if (this.solarMode) {
+      cancelAnimationFrame(this.tipRaf);
+      this.tipRaf = requestAnimationFrame(() => {
+        const b = this.buildingAt(e);
+        this.setHover(b?.p ?? null);
+        this.renderer.domElement.style.cursor = b ? 'pointer' : 'crosshair';
+      });
+      return;
+    }
     this.showTip(e, true);
   };
   /** The name of what is under the pointer (a vehicle only when `vehicles`), next to it. */
   private showTip(e: PointerEvent, vehicles: boolean) {
     cancelAnimationFrame(this.tipRaf);
     this.tipRaf = requestAnimationFrame(() => {
-      const v = this.follow || !vehicles ? null : this.vehicleAt(e);
-      if (vehicles) this.renderer.domElement.style.cursor = v ? 'pointer' : '';
+      const v = this.follow || !vehicles || this.solarMode ? null : this.vehicleAt(e);
+      if (vehicles) this.renderer.domElement.style.cursor = v ? 'pointer' : this.solarMode ? 'crosshair' : '';
       const veh = v && { name: v.kind === 'car' ? v.name : v.train.name, kind: 'Click to follow' };
       const p = veh ? null : this.groundAt(e), f = veh || (p && this.lookup(p)), tip = this.dom.tip;
       if (!f) return this.hideTip();
