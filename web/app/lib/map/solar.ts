@@ -12,6 +12,8 @@ export type SolarResult = SolarOutput & {
   /** Roof cells as quads in local map metres [x, y, height above ground], for drawing. */
   quads: RoofCell[];
   years: [number, number];
+  lat: number;
+  lon: number;
 };
 
 
@@ -32,7 +34,7 @@ function strang(lat: number, lon: number, from: number, to: number) {
     p = (async () => {
       const get = async (param: number) => {
         const r = await fetch(`${STRANG}/lon/${lon.toFixed(3)}/lat/${lat.toFixed(3)}/parameter/${param}/data.json?from=${from}010100&to=${to}123123&interval=hourly`);
-        if (!r.ok) throw new Error(r.status === 404 ? 'SMHI has no sunlight data here (STRÅNG covers the Nordic countries)' : 'SMHI ' + r.status);
+        if (!r.ok) throw new Error(r.status === 404 ? 'SMHI saknar soldata här (STRÅNG täcker Norden)' : 'SMHI ' + r.status);
         return (await r.json()) as { date_time: string; value: number }[];
       };
       const [dni, dhi, sun] = await Promise.all([get(118), get(122), get(119)]);
@@ -85,7 +87,7 @@ const bilinear = (g: TMGrid<Float32Array>, E: number, N: number) => {
 /** Analyse the roof of the building with footprint `p` (local map metres). */
 export async function analyseRoof(ctx: SolarCtx, p: Poly, onProgress: (step: string, f?: number) => void): Promise<SolarResult> {
   const { P, elev, surface } = ctx;
-  if (!surface || !elev?.tm) throw new Error('Needs Lantmäteriet laser data (Sweden)');
+  if (!surface || !elev?.tm) throw new Error('Kräver Lantmäteriets laserdata (Sverige)');
   const sg = surface.grid, dtm = elev.tm, toTM = surface.toTM;
   let cx = 0, cy = 0;
   for (const [x, y] of p.outer) { cx += x; cy += y; }
@@ -93,7 +95,7 @@ export async function analyseRoof(ctx: SolarCtx, p: Poly, onProgress: (step: str
   const [lat, lon] = P.unproj(cx, cy);
 
   const thisYear = new Date().getUTCFullYear(), from = thisYear - 3, to = thisYear - 1;
-  onProgress('Fetching sunlight data from SMHI');
+  onProgress('Hämtar soldata från SMHI');
   const yearsP = strang(lat, lon, from, to);
   const farP = farTerrain(lat, lon).catch(() => null);
 
@@ -106,7 +108,7 @@ export async function analyseRoof(ctx: SolarCtx, p: Poly, onProgress: (step: str
   const j0 = Math.max(0, Math.floor((sg.maxN - Math.max(...Ns) - SHADE_RADIUS) / sg.res));
   const j1 = Math.min(sg.H, Math.ceil((sg.maxN - Math.min(...Ns) + SHADE_RADIUS) / sg.res));
   const W = i1 - i0, H = j1 - j0;
-  if (W <= 0 || H <= 0) throw new Error('This building is outside the laser data');
+  if (W <= 0 || H <= 0) throw new Error('Byggnaden ligger utanför laserdatan');
   const dsm = new Float32Array(W * H), ground = new Float32Array(W * H), above = new Float32Array(W * H);
   const inside = (E: number, N: number) => pip(E, N, outer) && !holes.some(h => pip(E, N, h));
   const cE = (i: number) => sg.minE + (i0 + i + 0.5) * sg.res, cN = (j: number) => sg.maxN - (j0 + j + 0.5) * sg.res;
@@ -121,7 +123,7 @@ export async function analyseRoof(ctx: SolarCtx, p: Poly, onProgress: (step: str
     dsm[k] = ground[k] + above[k];
     if (roof[k]) { roofCells++; zRoof += dsm[k]; }
   }
-  if (roofCells < 10) throw new Error('Not enough laser points on this roof');
+  if (roofCells < 10) throw new Error('För få laserpunkter på det här taket');
   zRoof /= roofCells;
 
   // grid azimuth of true north (meridian convergence)
@@ -129,7 +131,7 @@ export async function analyseRoof(ctx: SolarCtx, p: Poly, onProgress: (step: str
   const northAz = Math.atan2(e2 - e1, n2 - n1) * 180 / Math.PI;
 
   // horizon beyond the window: Lantmäteriet terrain inside the map area, coarse terrain further out
-  onProgress('Measuring the horizon');
+  onProgress('Mäter horisonten');
   const far = await farP;
   const here = new LocalProjection(lat, lon), horizon = new Float32Array(360);
   for (let a = 0; a < 360; a++) {
@@ -148,16 +150,16 @@ export async function analyseRoof(ctx: SolarCtx, p: Poly, onProgress: (step: str
   }
 
   const years = await yearsP;
-  onProgress('Following the sun through the year', 0);
+  onProgress('Simulerar sol & skuggor timme för timme', 0);
   const input: SolarInput = { lat, lon, northAz, W, H, dsm, ground, roof, horizon, years, refYear: 2024 };
   const out = await new Promise<SolarOutput>((resolve, reject) => {
     const w = new Worker(new URL('./solar.worker.ts', import.meta.url), { type: 'module' });
     w.onmessage = (e: MessageEvent<{ progress?: number; result?: SolarOutput; error?: string }>) => {
-      if (e.data.progress !== undefined) onProgress('Following the sun through the year', e.data.progress);
+      if (e.data.progress !== undefined) onProgress('Simulerar sol & skuggor timme för timme', e.data.progress);
       if (e.data.result) { resolve(e.data.result); w.terminate(); }
       if (e.data.error) { reject(new Error(e.data.error)); w.terminate(); }
     };
-    w.onerror = e => { reject(new Error(e.message || 'Solar worker failed')); w.terminate(); };
+    w.onerror = e => { reject(new Error(e.message || 'Solberäkningen misslyckades')); w.terminate(); };
     w.postMessage(input);
   });
 
@@ -177,7 +179,7 @@ export async function analyseRoof(ctx: SolarCtx, p: Poly, onProgress: (step: str
     };
     quads.push({ corners: [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)], kwh: out.kwh[u], hours: out.hours[u], facet: out.facet[u] });
   }
-  return { ...out, quads, years: [from, to] };
+  return { ...out, quads, years: [from, to], lat, lon };
 }
 
 /**

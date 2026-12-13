@@ -5,32 +5,26 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { LocalProjection, inPoly, pick, polygons, rand, segDist, toXY, type OsmData, type Poly, type XY } from './geo';
 import type { Elevation, Imagery, LaserTrees, Surface } from './sources';
 import { measureRoof, obb, polyArea, roofGeometry, roofSpec } from './roofs';
-import { Traffic, type Car, type RoadWay } from './traffic';
-import { Railway, type RailWay, type Train } from './rail';
 import { Post, SkyDome, fitShadow, groundMaterial, skyDirection } from './look';
-import { nightUniforms, seasonalGround, seasonalRoof, setSeason } from './season';
-import { instant, sunPosition, type Season } from './sun';
-import { heat, type SolarCtx, type SolarResult } from './solar';
-import { PANEL, PANEL_AREA, layoutPanels, type Rect } from './panels';
-import { Water } from './water';
+import { instant, sunPosition } from './sun';
+import { heat, type Facet, type SolarCtx, type SolarResult } from './solar';
+import { PANEL, layoutPanels, type Rect } from './panels';
 import { Forest, type TreeSpec } from './forest';
-import { Props } from './props';
-import { HouseDetails, PLINTH, roofTexture, roofUVs, wallTexture } from './houses';
+import { PLINTH, roofTexture, roofUVs, wallTexture } from './houses';
 import { cleanPhoto } from './photo';
-import { bridgeGeometry, findUnderpasses, isBridge, isTunnel, makeDeckAt, makeSpansAt, openingGround, underpassEarthworks, type Bridge } from './bridges';
 import {
-  FIELDS, GROUND, LAND, LAND_ORDER, PLACE_KINDS, ROAD, ROOFS, UNPAVED, WALLS, WATER, buildingHeight, pretty, type MapStyle,
+  FIELDS, GROUND, LAND, LAND_ORDER, ROAD, ROOFS, UNPAVED, WALLS, WATER, buildingHeight, pretty,
 } from './styles';
+import type { PriceZone } from './prices';
 
 const UP = new THREE.Vector3(0, 1, 0);
 
-export type BuildInput = { P: LocalProjection; data: OsmData; elev: Elevation | null; img: Imagery | null; laser: LaserTrees | null; surface?: Surface | null; R: number; exag: number; style: MapStyle };
+export type BuildInput = { P: LocalProjection; data: OsmData; elev: Elevation | null; img: Imagery | null; laser: LaserTrees | null; surface?: Surface | null; R: number };
 export type BuildStats = { buildings: number; roofsMeasured: number; trees: number; treeSource?: 'laser' | 'estimated'; elevMin: number | null; elevMax: number | null };
 type Named = { name: string; kind: string };
 type Sample = (x: number, y: number, r?: number) => THREE.Color | null;
-type Label = { name: string; x: number; y: number; h: number; kind: 'place' | 'water'; el: HTMLDivElement };
 
-export type EngineDom = { container: HTMLElement; labels: HTMLElement; tip: HTMLElement; compass: HTMLElement };
+export type EngineDom = { container: HTMLElement; compass: HTMLElement };
 
 function paint(g: THREE.BufferGeometry, hex: THREE.ColorRepresentation, roofHex?: THREE.ColorRepresentation) {
   const c = new THREE.Color(hex), r = roofHex !== undefined ? new THREE.Color(roofHex) : c;
@@ -115,41 +109,78 @@ function wallFor(roof: THREE.Color | null, kind: 'house' | 'barn' | 'church', ar
               : pick(['#a8452e', '#9c3a26', '#f4f1ea', '#ddd6c8', '#efe3bf']);
 }
 
-export type PanelLayout = { panels: number; kwp: number; kwh: number };
+export type RoofPanelItem = {
+  id: number;
+  sideId: number;
+  /** Annual solar irradiance (kWh/m²/yr) at this panel's exact position on the roof. */
+  irradiance: number;
+  /** True when shaded (< 70% of ideal) or obstructed by a real LiDAR protrusion (chimney/vent/branch). */
+  blocked?: 'shade' | 'obstacle';
+};
 
-let panelTex: THREE.Texture | null = null;
-/** A solar panel's face: dark blue cells in a 6 × 10 grid, thin light lines, a silver frame. */
-function panelTexture() {
-  if (panelTex) return panelTex;
+export type RoofSideLayout = {
+  id: number;
+  tilt: number;
+  azimuth: number;
+  area: number;
+  kwhM2: number;
+  sunHours: number;
+  shade: number;
+  monthlyKwhM2: number[];
+  captureOre: Record<PriceZone, number>;
+  monthlyCaptureOre: Record<PriceZone, number[]>;
+  panels: RoofPanelItem[];
+};
+
+export type PanelLayout = {
+  sides: RoofSideLayout[];
+  panels: RoofPanelItem[];
+  /** Panel IDs disabled by default (shaded or obstructed), still clickable by the user. */
+  defaultDisabled: number[];
+  /** Number of panels active by default. */
+  defaultCount: number;
+  /** Number of roof obstacle/shaded spots detected from LiDAR. */
+  blockedCount: number;
+};
+
+let panelTexBlue: THREE.Texture | null = null;
+let panelTexBlack: THREE.Texture | null = null;
+/** A solar panel's face: blue or all-black cells in a 6 × 10 grid. */
+function panelTexture(allBlack = false) {
+  if (allBlack && panelTexBlack) return panelTexBlack;
+  if (!allBlack && panelTexBlue) return panelTexBlue;
   const W = 120, H = 182, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   const g = cv.getContext('2d')!;
-  g.fillStyle = '#c9ced4'; g.fillRect(0, 0, W, H);
-  g.fillStyle = '#16233f'; g.fillRect(4, 4, W - 8, H - 8);
-  g.strokeStyle = 'rgba(160,180,215,.35)'; g.lineWidth = 1;
+  g.fillStyle = allBlack ? '#22262c' : '#c9ced4'; g.fillRect(0, 0, W, H);
+  g.fillStyle = allBlack ? '#12151a' : '#16233f'; g.fillRect(4, 4, W - 8, H - 8);
+  g.strokeStyle = allBlack ? 'rgba(255,255,255,.10)' : 'rgba(160,180,215,.35)'; g.lineWidth = 1;
   for (let i = 1; i < 6; i++) { const x = 4 + (W - 8) * i / 6; g.beginPath(); g.moveTo(x, 4); g.lineTo(x, H - 4); g.stroke(); }
   for (let j = 1; j < 10; j++) { const y = 4 + (H - 8) * j / 10; g.beginPath(); g.moveTo(4, y); g.lineTo(W - 4, y); g.stroke(); }
-  panelTex = new THREE.CanvasTexture(cv);
-  panelTex.colorSpace = THREE.SRGBColorSpace;
-  panelTex.anisotropy = 4;
-  return panelTex;
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  if (allBlack) panelTexBlack = tex; else panelTexBlue = tex;
+  return tex;
 }
 
-/** All panels of a roof in one mesh, slightly above the roof. */
-function panelMesh(panels: { corners: THREE.Vector3[]; n: THREE.Vector3; sideways: boolean }[]) {
-  const pos: number[] = [], uv: number[] = [], lift = 0.14;
-  for (const { corners: c, n, sideways } of panels) {
-    const q = c.map(v => v.clone().addScaledVector(n, lift));
-    // texture upright: u across the short side
-    const t = sideways ? [[0, 1], [0, 0], [1, 0], [1, 1]] : [[0, 0], [1, 0], [1, 1], [0, 1]];
-    for (const i of [0, 1, 2, 0, 2, 3]) { pos.push(q[i].x, q[i].y, q[i].z); uv.push(t[i][0], t[i][1]); }
-  }
+/** One individual clickable panel mesh, slightly above the roof. */
+function makeSinglePanelMesh(
+  corners: THREE.Vector3[], n: THREE.Vector3, sideways: boolean, panelId: number,
+  mat: THREE.Material,
+) {
+  const lift = 0.14;
+  const q = corners.map(v => v.clone().addScaledVector(n, lift));
+  const t = sideways ? [[0, 1], [0, 0], [1, 0], [1, 1]] : [[0, 0], [1, 0], [1, 1], [0, 1]];
+  const pos: number[] = [], uv: number[] = [];
+  for (const i of [0, 1, 2, 0, 2, 3]) { pos.push(q[i].x, q[i].y, q[i].z); uv.push(t[i][0], t[i][1]); }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   geo.computeVertexNormals();
-  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: panelTexture(), metalness: 0.35, roughness: 0.28, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }));
+  const m = new THREE.Mesh(geo, mat);
   m.castShadow = true;
   m.renderOrder = 6;
+  m.userData.panelId = panelId;
   return m;
 }
 
@@ -163,16 +194,22 @@ export class MapEngine {
   private fly: { from: THREE.Vector3; fromT: THREE.Vector3; pos: THREE.Vector3; target: THREE.Vector3; t0: number; ms: number } | null = null;
   private H: (x: number, y: number) => number = () => 0;
   private R = 1000;
-  private named = { buildings: [] as (Named & { p: Poly; hi: number })[], roads: [] as (Named & { pts: XY[]; w: number })[], areas: [] as (Named & { polys: Poly[]; water: boolean })[] };
-  private labels: Label[] = [];
+  private named = { buildings: [] as (Named & { p: Poly; hi: number })[] };
   private homeView: { pos: THREE.Vector3; target: THREE.Vector3 } | null = null;
   private tipRaf = 0;
   private disposed = false;
   onUserInteract?: () => void;
-  /** In sun mode a click on a building reports it here instead of following traffic. */
+  /** Clicking a building selects it for solar analysis. */
   onSolarPick?: (b: { p: Poly; name: string; kind: string }) => void;
-  private solarMode = false;
+  /** Clicking an individual solar panel on the active roof toggles it on/off. */
+  onPanelToggle?: (panelId: number) => void;
+  private solarMode = true;
   private solarMesh: THREE.Group | null = null;
+  private panelMeshes = new Map<number, THREE.Mesh>();
+  private blockedPanels = new Set<number>();
+  private activePanelMat: THREE.MeshStandardMaterial | null = null;
+  private offPanelMat: THREE.MeshBasicMaterial | null = null;
+  private blockedPanelMat: THREE.MeshBasicMaterial | null = null;
   private hover: { p: Poly; group: THREE.Group } | null = null;
   private buildingMeshes: THREE.Mesh[] = [];
   private roofMesh: THREE.Mesh | null = null;
@@ -181,17 +218,7 @@ export class MapEngine {
   solarCtx: SolarCtx | null = null;
   private lastNow = 0;
   private frameNo = 0;
-  private traffic: Traffic | null = null;
-  private railway: Railway | null = null;
-  private water: Water | null = null;
-  private props: Props | null = null;
-  /** Follow cam: the vehicle being followed, and callbacks for the HUD. */
-  private follow: { name: string; pose: () => { pos: THREE.Vector3; fwd: THREE.Vector3; kmh: number; back: number; up: number } | null; hudAt: number } | null = null;
-  private followLook = new THREE.Vector3();
-  onFollow?: (name: string, kmh: number) => void;
-  onFollowEnd?: () => void;
   private downAt: [number, number] | null = null;
-  private trafficOn = true;
 
   constructor(private dom: EngineDom) {
     const r = this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -216,7 +243,7 @@ export class MapEngine {
     // city-builder style: left-drag grabs the ground (handled below), right/middle-drag rotates and tilts
     c.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: THREE.MOUSE.ROTATE } as unknown as typeof c.mouseButtons;
     c.rotateSpeed = 0.6;
-    c.addEventListener('start', () => { this.fly = null; this.stopFollow(); this.onUserInteract?.(); });
+    c.addEventListener('start', () => { this.fly = null; this.onUserInteract?.(); });
 
     this.scene.add(this.hemi); // sky light mostly comes from the environment map
     this.sun.castShadow = true;
@@ -235,7 +262,6 @@ export class MapEngine {
     addEventListener('keydown', this.onKey);
     addEventListener('keyup', this.onKeyUp);
     addEventListener('blur', this.onBlur);
-    r.domElement.addEventListener('pointerleave', this.hideTip);
     // touch: twisting two fingers rotates the map (MapControls does one-finger pan, pinch and two-finger drag)
     r.domElement.addEventListener('pointerdown', this.onTouch);
     r.domElement.addEventListener('pointermove', this.onTouch);
@@ -250,51 +276,36 @@ export class MapEngine {
   private hemi = new THREE.HemisphereLight(0xdfeaf5, 0x6b7a52, 0.35);
   private lightDir = new THREE.Vector3(0, 1, 0);
   private place: [number, number] = [56, 14];
-  private time: { season: Season; hour: number } = { season: 'summer', hour: 15 };
+  private sunHour = 13;
   private lightDirty = false;
   private lastSky = new THREE.Vector3(9, 9, 9);
 
-  /** Season and local clock time (0–24). Cheap: lighting updates on the next frame, nothing is rebuilt. */
-  setTime(season: Season, hour: number) {
-    if (season !== this.time.season) { setSeason(season); this.water?.setIce(season === 'winter'); this.forest?.setBare(season === 'winter'); }
-    this.time = { season, hour };
+  /** Local clock hour (summer daylight) for real-time 3D shadow inspection. */
+  setSunHour(hour: number) {
+    this.sunHour = hour;
     this.lightDirty = true;
   }
 
-  /** Sun or moon, sky, ambient light, exposure and haze for the current place, season and hour. */
+  /** Clear daylight sun, sky, ambient light and haze for the current place and hour. */
   private applyLight() {
     this.lightDirty = false;
     const [lat, lon] = this.place;
-    const { elevation: e, azimuth: az } = sunPosition(lat, lon, instant(lat, lon, this.time.season, this.time.hour));
+    const { elevation: e, azimuth: az } = sunPosition(lat, lon, instant(lat, lon, 'summer', this.sunHour));
     const ss = THREE.MathUtils.smoothstep;
-    const day = ss(e, -6, 10), night = 1 - ss(e, -12, -2);
-    const sunI = 3.4 * ss(e, -4, 8), moonI = 0.7 * (1 - ss(e, -8, -3));
-    if (sunI >= moonI) {
-      // keep the light a few degrees up: a sun on the horizon would cast shadows across the whole map
-      this.lightDir.copy(skyDirection(Math.max(e, 8), az));
-      this.sun.intensity = sunI;
-      this.sun.color.set(0xffa860).lerp(new THREE.Color(0xfff0dc), ss(e, 2, 28));
-    } else {
-      this.lightDir.copy(skyDirection(38, (az + 180) % 360)); // moonlight, roughly opposite the sun
-      this.sun.intensity = moonI;
-      this.sun.color.set(0x8fa6d8);
-    }
-    // lights come on around sunset
-    const lights = 1 - ss(e, -4, 3);
-    nightUniforms.uLights.value = lights;
-    this.post.setGlow(lights);
-    this.traffic?.setLights(lights);
-    this.railway?.setLights(lights);
-    this.hemi.intensity = 0.16 + 0.19 * day;
-    this.hemi.color.set(0x3a4a70).lerp(new THREE.Color(0xdfeaf5), day);
-    this.hemi.groundColor.set(0x1a1f2a).lerp(new THREE.Color(0x6b7a52), day);
-    this.renderer.toneMappingExposure = 0.75 + 0.55 * (1 - ss(e, -6, 10)); // eyes adapt at dusk and night
-    // low sun: the bright, warm sky does more of the lighting
-    this.scene.environmentIntensity = 0.18 + 0.3 * ss(e, -6, 0) * (1 - ss(e, 4, 20));
+    const day = ss(e, -4, 10);
+    this.lightDir.copy(skyDirection(Math.max(e, 8), az));
+    this.sun.intensity = 3.2 * Math.max(0.25, ss(e, -2, 8));
+    this.sun.color.set(0xffb470).lerp(new THREE.Color(0xfff4e4), ss(e, 4, 28));
+    this.post.setGlow(0);
+    this.hemi.intensity = 0.22 + 0.16 * day;
+    this.hemi.color.set(0x8aa4c4).lerp(new THREE.Color(0xdfeaf5), day);
+    this.hemi.groundColor.set(0x4a5442).lerp(new THREE.Color(0x6b7a52), day);
+    this.renderer.toneMappingExposure = 0.8;
+    this.scene.environmentIntensity = 0.22;
     const fog = (this.scene.fog as THREE.Fog).color;
-    fog.set(0xc4d3de).lerp(new THREE.Color(0xd8ad8a), (1 - ss(e, 2, 14)) * day).lerp(new THREE.Color(0x141c2c), night);
-    const skyDir = skyDirection(e, az);
-    if (skyDir.distanceTo(this.lastSky) > 0.004) { this.sky.update(skyDir, 1 - ss(e, -6, 4), 1 - ss(e, -14, -4)); this.lastSky.copy(skyDir); }
+    fog.set(0xc4d3de).lerp(new THREE.Color(0xd8b89a), (1 - ss(e, 4, 16)) * day);
+    const skyDir = skyDirection(Math.max(e, 2), az);
+    if (skyDir.distanceTo(this.lastSky) > 0.004) { this.sky.update(skyDir, 1 - ss(e, -2, 6), 0); this.lastSky.copy(skyDir); }
   }
 
   dispose() {
@@ -310,7 +321,6 @@ export class MapEngine {
     this.sky.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
-    this.dom.labels.innerHTML = '';
   }
 
   // ---------- loop / camera ----------
@@ -326,26 +336,21 @@ export class MapEngine {
   private tick = (now: number) => {
     const dt = this.lastNow ? (now - this.lastNow) / 1000 : 0;
     this.lastNow = now;
-    if (this.trafficOn) { this.traffic?.update(dt); this.railway?.update(dt); }
-    this.water?.update(dt);
-    this.props?.update(dt);
     this.forest?.update(this.camera.position, now);
     this.applyKeys(dt);
     this.applyGlide(dt);
-    if (this.follow) this.updateFollow(dt, now);
-    else if (this.fly) {
+    if (this.fly) {
       const f = this.fly, k = Math.min(1, (now - f.t0) / f.ms), e = 1 - Math.pow(1 - k, 3);
       this.camera.position.lerpVectors(f.from, f.pos, e);
       this.controls.target.lerpVectors(f.fromT, f.target, e);
       if (k >= 1) this.fly = null;
     }
-    if (!this.follow) this.controls.update();
-    const center = this.follow ? this.followLook : this.controls.target;
+    this.controls.update();
+    const center = this.controls.target;
     if (this.lightDirty) this.applyLight();
     fitShadow(this.sun, this.lightDir, center, this.camera.position.distanceTo(center), this.R * 1.35);
     if ((this.frameNo++ & 1) === 0) this.renderer.shadowMap.needsUpdate = true;
     this.post.render();
-    this.updateLabels();
     this.dom.compass.style.transform = `rotate(${THREE.MathUtils.radToDeg(this.controls.getAzimuthalAngle())}deg)`;
   };
 
@@ -375,7 +380,6 @@ export class MapEngine {
   debugView(lat: number, lon: number, dist: number, heightK = 0.6, yaw = 0.6) {
     const ctx = this.treeCtx;
     if (!ctx) return;
-    this.stopFollow();
     const [x, y] = ctx.P.proj(lat, lon), h = ctx.H(x, y);
     const target = new THREE.Vector3(x, h + 2, -y);
     this.fly = null;
@@ -392,18 +396,16 @@ export class MapEngine {
   // ---------- build ----------
 
   private clearWorld() {
-    this.stopFollow();
     if (!this.world) return;
+    this.clearSolar();
     this.world.traverse(o => {
       const m = o as THREE.Mesh;
       m.geometry?.dispose();
-      // some meshes (cars) have one material per part
       const mats = (Array.isArray(m.material) ? m.material : m.material ? [m.material] : []) as THREE.MeshStandardMaterial[];
       for (const mat of mats) { mat.map?.dispose(); mat.dispose(); }
     });
     this.scene.remove(this.world);
     this.world = null;
-    this.solarMesh = null;
     this.hover = null;
     this.buildingMeshes = [];
     this.roofMesh = null;
@@ -411,82 +413,54 @@ export class MapEngine {
     this.forest?.dispose();
     this.forest = null;
     this.treeCtx = null;
-    this.traffic?.dispose();
-    this.traffic = null;
-    this.railway?.dispose();
-    this.railway = null;
-    this.water?.dispose();
-    this.water = null;
-    this.props?.dispose();
-    this.props = null;
   }
 
-  build({ P, data, elev, img, laser, surface, R, exag, style }: BuildInput, animate: boolean): BuildStats {
+  build({ P, data, elev, img, laser, surface, R }: BuildInput, animate: boolean): BuildStats {
     if (this.disposed) return { buildings: 0, roofsMeasured: 0, trees: 0, elevMin: null, elevMax: null };
     this.clearWorld();
     const world = this.world = new THREE.Group();
     this.scene.add(world);
 
-    // terrain height in local meters, lowest point in the area ≈ 0
+    // terrain height in local meters, lowest point in the area ≈ 0 (true 1:1 elevation)
     const hiRes = elev?.source === 'lantmateriet';
     const seg = Math.min(hiRes ? 500 : 300, Math.round(2 * R / (hiRes ? 4 : 8)));
     let base = Infinity, top = -Infinity;
     if (elev) for (let i = 0; i <= 24; i++) for (let j = 0; j <= 24; j++) {
       const h = elev.at(...P.unproj(-R + i * R / 12, -R + j * R / 12)); base = Math.min(base, h); top = Math.max(top, h);
     }
-    const H = this.H = elev ? (x: number, y: number) => (elev.at(...P.unproj(x, y)) - base) * exag : () => 0;
+    const H = this.H = elev ? (x: number, y: number) => elev.at(...P.unproj(x, y)) - base : () => 0;
     this.R = R;
     this.place = P.unproj(0, 0) as [number, number];
     this.solarCtx = { P, elev, surface: surface ?? null };
     this.lightDirty = true;
 
-    // short tunnels under roads are underpasses: drawn on the surface, with a deck carrying the road above
-    const { underIds, decks: overDecks, openings } = findUnderpasses(data.elements.filter(el => el.type === 'way' && el.geometry && el.geometry.length > 1 && el.tags?.highway && el.tags.area !== 'yes').map(el => {
-      const t = el.tags!;
-      return { id: el.id, pts: toXY(P, el.geometry!), width: ROAD[t.highway]?.[0] ?? 3, tunnel: isTunnel(t), bridge: isBridge(t), layer: parseFloat(t.layer) || 0 };
-    }), H);
-    const tunnel = (el: { id: number }, t: Record<string, string>) => isTunnel(t) && !underIds.has(el.id);
-    const { tex, roadMask, forests, sample, roofTints } = this.drawMapTexture(P, data, R, style, img, laser, tunnel);
+    const { tex, forests, sample, roofTints } = this.drawMapTexture(P, data, R, img, laser);
     const g = new THREE.PlaneGeometry(2 * R, 2 * R, seg, seg).rotateX(-Math.PI / 2);
     const pos = g.attributes.position;
     let minY = Infinity;
-    const inOpening = openings.length ? openingGround(openings, H, (2 * R) / seg) : null;
     for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i), yy = -pos.getZ(i), y = inOpening?.(x, yy) ?? H(x, yy);
+      const x = pos.getX(i), yy = -pos.getZ(i), y = H(x, yy);
       pos.setY(i, y); minY = Math.min(minY, y);
     }
     g.computeVertexNormals();
     const groundMat = groundMaterial(tex, R);
-    seasonalGround(groundMat, roadMask);
     const ground = new THREE.Mesh(g, groundMat);
-    if (openings.length) {
-      // embankments filled back up around underpasses, with retaining walls
-      const ew = underpassEarthworks(openings, H, R);
-      const fillMesh = new THREE.Mesh(ew.fill, groundMat);
-      fillMesh.receiveShadow = true;
-      const wallMesh = new THREE.Mesh(ew.walls, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, side: THREE.DoubleSide }));
-      wallMesh.castShadow = wallMesh.receiveShadow = true;
-      world.add(fillMesh, wallMesh);
-    }
     ground.receiveShadow = true;
     world.add(ground);
     world.add(this.skirt(H, R, seg, minY - 30));
 
-    // buildings (sunk below the lowest footprint point), named things, places
-    const roofOwner: Poly[] = []; // the building each roof part belongs to
-    const wallGeos: THREE.BufferGeometry[] = [], plinthGeos: THREE.BufferGeometry[] = [], roofGeos: THREE.BufferGeometry[] = [], details = new HouseDetails(), treePts: XY[] = [], places: { name: string; xy: XY }[] = [];
-    const named: typeof this.named = { buildings: [], roads: [], areas: [] };
+    // buildings (clean architectural volumes measured from LiDAR, no fake chimneys or windows)
+    const roofOwner: Poly[] = [];
+    const wallGeos: THREE.BufferGeometry[] = [], plinthGeos: THREE.BufferGeometry[] = [], roofGeos: THREE.BufferGeometry[] = [], treePts: XY[] = [];
+    const named: typeof this.named = { buildings: [] };
     let buildingCount = 0, roofsMeasured = 0;
     const heightAt = surface ? (x: number, y: number) => surface.at(...P.unproj(x, y)) : null;
-    const drivable: RoadWay[] = [], bridges: Bridge[] = [], railWays: RailWay[] = [], lakes: Poly[] = [];
-    const allRoads: { pts: XY[]; w: number; highway: string }[] = [];
 
     const inside = ([x, y]: XY) => Math.abs(x) < R && Math.abs(y) < R;
     for (const el of data.elements) {
       const t = el.tags || {};
       if (el.type === 'node') {
         if (t.natural === 'tree') treePts.push(P.proj(el.lat!, el.lon!));
-        if (t.place && t.name && PLACE_KINDS.has(t.place)) places.push({ name: t.name, xy: P.proj(el.lat!, el.lon!) });
         continue;
       }
       if (t.building) {
@@ -496,100 +470,50 @@ export class MapEngine {
           for (const [x, y] of p.outer) { cx += x; cy += y; }
           cx /= p.outer.length; cy /= p.outer.length;
           const hs = [...p.outer, [cx, cy] as XY].map(([x, y]) => H(x, y));
-          const lo = Math.min(...hs) - 1.5 * exag, hi = Math.max(...hs);
+          const lo = Math.min(...hs) - 1.5, hi = Math.max(...hs);
           try {
             let box = obb(p.outer);
             let spec = roofSpec(t, box, polyArea(p) / Math.max(1, box.long * box.short));
-            // real roof shape from the laser data when it's clean enough (OSM height/roof tags still win)
             const measured = heightAt && !t.height && !t['roof:shape'] ? measureRoof(p, box, heightAt) : null;
             if (measured) { box = measured.box; spec = measured.spec; roofsMeasured++; }
-            const church = t.building === 'church' || t.building === 'cathedral' || t.amenity === 'place_of_worship';
-            // churches: OSM 'height' is usually the tower's, so keep the nave at a normal height and add a tower + spire
-            const towerH = church ? THREE.MathUtils.clamp(parseFloat(t.height) || 32, 18, 110) : 0;
-            if (church) spec = { type: 'gabled', pitch: 45, eave: Math.min(11, Math.max(6, box.short * 0.5)) };
             const walls = spec.type === 'flat' ? (measured ? spec.eave : buildingHeight(t)) : spec.eave;
-            const geo = new THREE.ExtrudeGeometry(shape(p), { depth: walls + (hi - lo), bevelEnabled: false, steps: /turning torso/i.test(t.name ?? '') ? 24 : 1 });
+            const geo = new THREE.ExtrudeGeometry(shape(p), { depth: walls + (hi - lo), bevelEnabled: false });
             geo.rotateX(-Math.PI / 2).translate(0, lo, 0);
-            // Malmö's Turning Torso: its famous 90° twist (OSM can't describe it, so it's a named special case)
-            if (/turning torso/i.test(t.name ?? '')) {
-              const pa = geo.attributes.position, v = new THREE.Vector3();
-              for (let i = 0; i < pa.count; i++) {
-                v.fromBufferAttribute(pa, i);
-                const a2 = ((v.y - lo) / (walls + hi - lo)) * (Math.PI / 2), dx = v.x - cx, dz = v.z + cy;
-                pa.setXYZ(i, cx + dx * Math.cos(a2) - dz * Math.sin(a2), v.y, -cy + dx * Math.sin(a2) + dz * Math.cos(a2));
-              }
-              geo.computeVertexNormals();
-            }
             const barn = /barn|farm_auxiliary|shed/.test(t.building);
             const real = roofTints.get(p) ?? null;
-            const roof: THREE.ColorRepresentation = real ? real.clone().multiplyScalar(1.1) : church ? '#55504b' : pick(ROOFS);
-            const wall = wallFor(real, church ? 'church' : barn ? 'barn' : 'house', polyArea(p));
-            const parts = [paint(geo, wall, roof)];
-            if (spec.type !== 'flat') parts.push(paint(roofUVs(roofGeometry(box, spec, hi + walls), box, spec), wall, roof));
-            if (church && box.long > 12) {
-              // west tower at one end of the nave: square shaft, then a four-sided spire
-              const side = Math.min(8, box.short * 0.6), shaft = towerH * 0.62, spire = towerH - shaft;
-              const end = box.long / 2 - side / 2, tx = box.cx - Math.cos(box.angle) * end, ty = box.cy - Math.sin(box.angle) * end;
-              const shaftGeo = new THREE.BoxGeometry(side, shaft + (hi - lo), side).rotateY(box.angle).translate(tx, lo + (shaft + hi - lo) / 2, -ty);
-              const spireGeo = new THREE.ConeGeometry(side * 0.72, spire, 4).rotateY(box.angle + Math.PI / 4).translate(tx, hi + shaft + spire / 2, -ty);
-              parts.push(paint(shaftGeo, wall, wall), paint(spireGeo, '#3f4a47', '#3f4a47'));
+            const roof: THREE.ColorRepresentation = real ? real.clone().multiplyScalar(1.1) : pick(ROOFS);
+            const wall = wallFor(real, barn ? 'barn' : 'house', polyArea(p));
+            const wallBox = paint(geo, wall, roof);
+            const spWall = splitFacing(wallBox);
+            wallGeos.push(spWall.walls);
+            if (spec.type === 'flat') {
+              roofGeos.push(spWall.roofs); roofOwner.push(p);
+            } else {
+              spWall.roofs.dispose(); // hidden attic cap under a pitched roof — don't treat it as a roof facet
+              const pitched = paint(roofUVs(roofGeometry(box, spec, hi + walls), box, spec), wall, roof);
+              const spRoof = splitFacing(pitched);
+              wallGeos.push(spRoof.walls);
+              roofGeos.push(spRoof.roofs); roofOwner.push(p);
+              pitched.dispose();
             }
-            for (const g of parts) { const sp = splitFacing(g); wallGeos.push(sp.walls); roofGeos.push(sp.roofs); roofOwner.push(p); g.dispose(); }
-            // windows, a front door, and a chimney on most pitched house roofs
-            const b = t.building, lv = parseFloat(t['building:levels']);
-            const kind = church ? 'church' : /barn|farm_auxiliary|stable|cowshed/.test(b) ? 'barn'
-              : /garage|garages|shed|carport|greenhouse|roof|hut/.test(b) ? 'shed'
-              : /apartments|industrial|commercial|retail|office|school|warehouse|hospital|public/.test(b) || lv >= 3 ? 'big' : 'house';
-            if (!/turning torso/i.test(t.name ?? '')) details.addWalls(p, hi, hi + walls, kind, el.id); // straight windows don't fit a twisted tower
-            if ((kind === 'house' || kind === 'barn') && spec.type !== 'flat') details.addRoofTrim(box, spec, hi + walls);
-            if (kind === 'house') details.addGableWindows(box, spec, hi + walls);
-            // a stone plinth the walls stand on, a few centimetres proud of the wall face
+            wallBox.dispose();
             const plinth = new THREE.ExtrudeGeometry(shape(p), { depth: hi + PLINTH - lo, bevelEnabled: false });
             const grow = 1 + 0.06 / Math.max(1.5, box.short / 2);
             plinth.rotateX(-Math.PI / 2).translate(-cx, lo, cy).scale(grow, 1, grow).translate(cx, 0, -cy);
             plinthGeos.push(plinth);
-            if (kind === 'house' && spec.type !== 'flat' && el.id % 10 < 7) details.addChimney(box, hi + walls + (box.short / 2) * Math.tan(spec.pitch * Math.PI / 180), el.id);
             buildingCount++;
           } catch { /* degenerate footprint */ }
           named.buildings.push({
             p, hi, name: t.name || (t['addr:street'] ? `${t['addr:street']} ${t['addr:housenumber'] || ''}`.trim() : ''),
-            kind: t.building === 'yes' ? (t.amenity ? pretty(t.amenity) : 'Building') : pretty(t.building),
+            kind: t.building === 'yes' ? (t.amenity ? pretty(t.amenity) : 'Byggnad') : pretty(t.building),
           });
         }
-        continue;
-      }
-      if ((t.highway || t.railway === 'rail') && el.type === 'way' && el.geometry && el.geometry.length > 1 && isBridge(t)) {
-        bridges.push({ pts: toXY(P, el.geometry), width: t.railway ? 4 : (ROAD[t.highway]?.[0] ?? 3), rail: !!t.railway });
-      }
-      for (const pts of overDecks.get(el.id) ?? []) bridges.push({ pts, width: ROAD[t.highway]?.[0] ?? 3, rail: false, under: true });
-      if (/^(rail|light_rail|narrow_gauge)$/.test(t.railway ?? '') && el.type === 'way' && el.geometry && el.geometry.length > 1 && t.service !== 'yard') {
-        const pts = toXY(P, el.geometry);
-        railWays.push({ pts, bridgeAt: isBridge(t) ? makeDeckAt(pts, H) : undefined, tunnel: isTunnel(t) });
-      }
-      if (t.highway && el.type === 'way' && el.geometry && el.geometry.length > 1 && t.area !== 'yes' && /^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street)(_link)?$/.test(t.highway)) {
-        const pts = toXY(P, el.geometry);
-        if (t.oneway === '-1') pts.reverse();
-        drivable.push({
-          pts, highway: t.highway.replace('_link', ''), oneway: t.oneway === 'yes' || t.oneway === '-1' || t.junction === 'roundabout' || t.highway === 'motorway',
-          deckAt: isBridge(t) ? makeDeckAt(pts, H) : overDecks.has(el.id) ? makeSpansAt(overDecks.get(el.id)!, ROAD[t.highway]?.[0] ?? 3, H) : undefined,
-          tunnel: tunnel(el, t),
-        });
-      }
-      if (t.natural === 'water' || t.waterway === 'riverbank' || t.landuse === 'reservoir' || t.landuse === 'basin') lakes.push(...polygons(P, el));
-      if (t.highway && el.type === 'way' && el.geometry && el.geometry.length > 1 && t.area !== 'yes' && !isBridge(t) && !tunnel(el, t)) allRoads.push({ pts: toXY(P, el.geometry), w: ROAD[t.highway]?.[0] ?? 3, highway: t.highway });
-      if (!t.name) continue;
-      if (t.highway && el.geometry) named.roads.push({ pts: toXY(P, el.geometry), w: ROAD[t.highway]?.[0] ?? 3, name: t.name, kind: pretty(t.highway) + ' road' });
-      else if (t.waterway && el.geometry && t.waterway !== 'riverbank') named.roads.push({ pts: toXY(P, el.geometry), w: 4, name: t.name, kind: pretty(t.waterway) });
-      else if (t.natural === 'water' || t.landuse || t.leisure || t.natural) {
-        const isWater = t.natural === 'water';
-        named.areas.push({ polys: polygons(P, el), name: t.name, kind: isWater ? pretty(t.water || 'lake') : pretty(t.landuse || t.leisure || t.natural), water: isWater });
       }
     }
     this.named = named;
-    const addBuildingMesh = (geos: THREE.BufferGeometry[], map: THREE.Texture, roughness: number, roof = false) => {
+    const addBuildingMesh = (geos: THREE.BufferGeometry[], map: THREE.Texture, roughness: number) => {
       if (!geos.length) return;
       const mat = new THREE.MeshStandardMaterial({ vertexColors: true, map, roughness });
-      if (roof) seasonalRoof(mat);
       const m = new THREE.Mesh(mergeGeometries(geos), mat);
       m.castShadow = m.receiveShadow = true;
       world.add(m);
@@ -597,7 +521,6 @@ export class MapEngine {
     };
     this.buildingMeshes = [];
     addBuildingMesh(wallGeos, wallTexture(), 0.85);
-    // where each building's roof sits in the merged roof mesh (vertex ranges), to colour exactly its roof
     this.roofRanges = new Map();
     for (let i = 0, at = 0; i < roofGeos.length; i++) {
       const n = roofGeos[i].attributes.position.count, own = roofOwner[i];
@@ -605,7 +528,7 @@ export class MapEngine {
       this.roofRanges.get(own)!.push([at, at + n]);
       at += n;
     }
-    addBuildingMesh(roofGeos, roofTexture(), 0.75, true);
+    addBuildingMesh(roofGeos, roofTexture(), 0.75);
     this.roofMesh = this.buildingMeshes[this.buildingMeshes.length - 1] ?? null;
     if (plinthGeos.length) {
       const m = new THREE.Mesh(mergeGeometries(plinthGeos.map(g => { g.deleteAttribute('uv'); return g; })), new THREE.MeshStandardMaterial({ color: '#77736c', roughness: 0.95 }));
@@ -613,49 +536,13 @@ export class MapEngine {
       world.add(m);
       plinthGeos.forEach(g => g.dispose());
     }
-    details.finish();
-    world.add(details.group);
-
-    // bridges (the bare-earth terrain has none)
-    const decks = bridges.flatMap(b => bridgeGeometry(b, H));
-    if (decks.length) {
-      const m = new THREE.Mesh(mergeGeometries(decks), new THREE.MeshStandardMaterial({ vertexColors: true, side: THREE.DoubleSide }));
-      m.castShadow = m.receiveShadow = true;
-      world.add(m);
-    }
-
-    // street furniture and small structures (lamps, bus stops, fences, power lines, parked cars, ...)
-    this.props = new Props({ P, data, H, R, buildings: named.buildings.map(b => b.p), roads: allRoads });
-    world.add(this.props.group);
-    nightUniforms.lightMap.value.dispose();
-    nightUniforms.lightMap.value = this.lampPools(this.props.lights, R);
-
-    // lakes with real water surfaces
-    // the sea: if the area reaches down to sea level, put a sea surface at 0 m (0.3 m up to hide shore noise)
-    const sea = elev && base < 1.5 ? { y: (0.3 - base) * exag, R } : null;
-    if (lakes.length || sea) { this.water = new Water(lakes, H, sea); this.water.setIce(this.time.season === 'winter'); world.add(this.water.group); }
-
-    // railway track + trains
-    if (railWays.length) {
-      this.railway = new Railway(railWays, H, R);
-      this.railway.setLights(nightUniforms.uLights.value);
-      world.add(this.railway.group);
-    }
-
-    // traffic on the drivable roads
-    if (drivable.length) {
-      this.traffic = new Traffic(drivable, H, R);
-      this.traffic.group.visible = this.trafficOn;
-      this.traffic.setLights(nightUniforms.uLights.value);
-      world.add(this.traffic.group);
-    }
 
     // trees: real laser-measured trees when available, otherwise scatter in forest polygons + mapped trees
-    this.treeCtx = { world, P, R, H, sample, buildings: named.buildings.map(b => b.p), bridges };
+    this.treeCtx = { world, P, R, H, sample, buildings: named.buildings.map(b => b.p) };
     const stats = { buildings: buildingCount, roofsMeasured, elevMin: elev ? Math.round(base) : null, elevMax: elev ? Math.round(top) : null };
     if (laser?.trees.length) {
       const n = this.setLaserTrees(laser);
-      this.finishBuild(R, H, places, named, inside, animate);
+      this.frame(R, H(0, 0), animate);
       return { ...stats, trees: n, treeSource: 'laser' };
     }
     const MAX = 26000, spacing = 110;
@@ -672,18 +559,12 @@ export class MapEngine {
     }
     const trees = treePts.filter(inside).map(([x, y]) => ({ x, y, h: rand(8, 13), r: rand(2, 3.2) }));
     this.replaceTrees(trees);
-    this.finishBuild(R, H, places, named, inside, animate);
+    this.frame(R, H(0, 0), animate);
     return { ...stats, trees: trees.length, treeSource: 'estimated' };
   }
 
-  private treeCtx: { world: THREE.Group; P: LocalProjection; R: number; H: (x: number, y: number) => number; sample: Sample | null; buildings: Poly[]; bridges: Bridge[] } | null = null;
+  private treeCtx: { world: THREE.Group; P: LocalProjection; R: number; H: (x: number, y: number) => number; sample: Sample | null; buildings: Poly[] } | null = null;
   private forest: Forest | null = null;
-
-  setTraffic(on: boolean) {
-    this.trafficOn = on;
-    if (!on) this.stopFollow();
-    if (this.traffic) this.traffic.group.visible = on;
-  }
 
   /** Swap the current trees (estimated or real) for a new set, keeping the rest of the scene. */
   private replaceTrees(trees: TreeSpec[]) {
@@ -691,7 +572,6 @@ export class MapEngine {
     if (!ctx) return;
     this.forest?.dispose();
     this.forest = new Forest(trees, ctx.H, ctx.sample);
-    this.forest.setBare(this.time.season === 'winter');
     ctx.world.add(this.forest.group);
     this.forest.update(this.camera.position, performance.now() + 1e6);
   }
@@ -701,7 +581,7 @@ export class MapEngine {
   setLaserTrees(laser: LaserTrees) {
     const ctx = this.treeCtx;
     if (!ctx || this.disposed) return 0;
-    const blocked = this.buildingMask(ctx.buildings, ctx.R, ctx.bridges);
+    const blocked = this.buildingMask(ctx.buildings, ctx.R);
     const real: TreeSpec[] = [];
     for (const [lon, lat, h, r] of laser.trees) {
       const [x, y] = ctx.P.proj(lat, lon);
@@ -713,7 +593,7 @@ export class MapEngine {
   }
 
   /** 1 m raster of building footprints (+1.5 m margin) so laser "trees" on roofs are dropped. */
-  private buildingMask(polys: Poly[], R: number, bridges: Bridge[] = []) {
+  private buildingMask(polys: Poly[], R: number) {
     const S = Math.ceil(2 * R), cv = document.createElement('canvas'); cv.width = cv.height = S;
     const ctx = cv.getContext('2d', { willReadFrequently: true })!;
     ctx.fillStyle = ctx.strokeStyle = '#000'; ctx.lineWidth = 3; ctx.lineJoin = ctx.lineCap = 'round';
@@ -722,49 +602,11 @@ export class MapEngine {
       p.outer.forEach(([x, y], i) => { const a = x + R, b = R - y; if (i) ctx.lineTo(a, b); else ctx.moveTo(a, b); });
       ctx.closePath(); ctx.fill(); ctx.stroke();
     }
-    // bridge decks show up in the laser data as tall "vegetation" too
-    for (const b of bridges) {
-      ctx.lineWidth = b.width + 4; ctx.beginPath();
-      b.pts.forEach(([x, y], i) => { const a = x + R, c = R - y; if (i) ctx.lineTo(a, c); else ctx.moveTo(a, c); });
-      ctx.stroke();
-    }
     const d = ctx.getImageData(0, 0, S, S).data;
     return (x: number, y: number) => {
       const px = Math.floor(x + R), py = Math.floor(R - y);
       return px >= 0 && py >= 0 && px < S && py < S && d[(py * S + px) * 4 + 3] > 0;
     };
-  }
-
-  /** Labels for places and named lakes, then lighting/camera framing. */
-  private finishBuild(R: number, H: (x: number, y: number) => number, places: { name: string; xy: XY }[],
-                      named: MapEngine['named'], inside: (p: XY) => boolean, animate: boolean) {
-    const lbl: Omit<Label, 'el' | 'h'>[] = places.filter(p => inside(p.xy)).map(p => ({ name: p.name, x: p.xy[0], y: p.xy[1], kind: 'place' as const }));
-    for (const a of named.areas) if (a.water) {
-      const big = a.polys.reduce<Poly | null>((m, p) => p.outer.length > (m?.outer.length || 0) ? p : m, null);
-      if (!big) continue;
-      let sx = 0, sy = 0;
-      for (const [x, y] of big.outer) { sx += x; sy += y; }
-      const c: XY = [sx / big.outer.length, sy / big.outer.length];
-      if (inside(c)) lbl.push({ name: a.name, x: c[0], y: c[1], kind: 'water' });
-    }
-    this.setLabels(lbl.map(l => ({ ...l, h: H(l.x, l.y) + (l.kind === 'place' ? 45 : 4) })));
-
-    this.frame(R, H(0, 0), animate);
-  }
-
-  /** Pools of light under street lamps, as a texture over the map (1 = fully lit), for the ground at night. */
-  private lampPools(lamps: { x: number; y: number; h: number }[], R: number) {
-    const S = 2048, k = S / (2 * R), cv = document.createElement('canvas'); cv.width = cv.height = S;
-    const ctx = cv.getContext('2d')!;
-    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, S, S);
-    ctx.globalCompositeOperation = 'lighter';
-    for (const l of lamps) {
-      const x = (l.x + R) * k, y = (R - l.y) * k, r = l.h * 1.7 * k;
-      const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-      g.addColorStop(0, 'rgba(255,255,255,0.9)'); g.addColorStop(0.2, 'rgba(255,255,255,0.62)'); g.addColorStop(0.55, 'rgba(255,255,255,0.2)'); g.addColorStop(1, 'rgba(255,255,255,0)');
-      ctx.fillStyle = g; ctx.fillRect(x - r, y - r, 2 * r, 2 * r);
-    }
-    return new THREE.CanvasTexture(cv);
   }
 
   private skirt(H: (x: number, y: number) => number, R: number, seg: number, bottom: number) {
@@ -810,8 +652,7 @@ export class MapEngine {
 
   // ---------- map texture (2D layers draped over terrain) ----------
 
-  private drawMapTexture(P: LocalProjection, data: OsmData, R: number, style: MapStyle, img: Imagery | null, laser: LaserTrees | null,
-                         tunnel: (el: { id: number }, t: Record<string, string>) => boolean) {
+  private drawMapTexture(P: LocalProjection, data: OsmData, R: number, img: Imagery | null, laser: LaserTrees | null) {
     const S = Math.min(4096, this.renderer.capabilities.maxTextureSize);
     const cv = document.createElement('canvas'); cv.width = cv.height = S;
     const ctx = cv.getContext('2d')!;
@@ -833,12 +674,9 @@ export class MapEngine {
     for (const el of data.elements) {
       const t = el.tags || {};
       if (t.building) { footprints.push(...polygons(P, el)); continue; }
-      if ((t.highway || t.railway) && (isBridge(t) || tunnel(el, t))) continue; // bridges get a deck; tunnels are underground
       if (t.highway && el.type === 'way' && el.geometry && t.area !== 'yes') {
         const [w, c] = ROAD[t.highway] || [3, '#8a8a8a'];
         roads.push({ pts: toXY(P, el.geometry), w, c, paved: !UNPAVED.has(t.highway) });
-      } else if (t.railway === 'rail' && el.geometry) {
-        // drawn in 3D by rail.ts
       } else if (t.waterway && el.type === 'way' && el.geometry && t.waterway !== 'riverbank') {
         const widths: Record<string, number> = { river: 10, canal: 8, stream: 2.5, ditch: 1.5, drain: 1.5 };
         waterLines.push({ pts: toXY(P, el.geometry), w: widths[t.waterway] ?? 2 });
@@ -854,7 +692,7 @@ export class MapEngine {
       }
     }
 
-    const photo = !!img && style !== 'illustrated';
+    const photo = !!img;
     let sample: Sample | null = null;
     const roofTints = new Map<Poly, THREE.Color>();
     if (photo && img) {
@@ -864,49 +702,21 @@ export class MapEngine {
       ctx.drawImage(img.cv, ax, ay, bx - ax, by - ay, 0, 0, S, S);
       ctx.filter = 'none';
       sample = this.makeSampler(cv, R);
-      // one smooth colour per roof: the median of its interior photo pixels, ignoring vegetation
       for (const p of footprints) { const c = roofColor(p, sample); if (c) roofTints.set(p, c); }
-      // the 3D houses and trees stand on the photo: paint out the photo's own flat roofs, crowns and their shadows
       const crowns = laser ? laser.trees.map(([lon, lat, h, r]) => { const [x, y] = P.proj(lat, lon); return { x, y, h, r }; }) : [];
       cleanPhoto(cv, R, footprints, crowns);
     } else {
       ctx.fillStyle = GROUND; ctx.fillRect(0, 0, S, S);
-      for (let i = 0; i < S * S / 60; i++) { // subtle grass grain
-        ctx.fillStyle = Math.random() < 0.5 ? 'rgba(255,255,240,.05)' : 'rgba(20,50,10,.05)';
-        ctx.fillRect(Math.random() * S, Math.random() * S, 2, 2);
-      }
       land.sort((a, b) => a.order - b.order).forEach(l => fill(l.polys, l.color));
     }
 
-    if (style !== 'satellite' || !photo) {
-      ctx.globalAlpha = photo ? 0.85 : 1;
-      // lake beds: dark and wet-looking; the actual water surface is a 3D mesh (water.ts), and wherever the bank
-      // rises above the water level this is what shows, so it must read as shore, not as painted water
-      if (waterPolys.length) { ctx.save(); ctx.globalAlpha = 1; fill(waterPolys, '#3b4a43'); ctx.restore(); }
-      waterLines.forEach(l => stroke(l.pts, l.w, WATER));
-      roads.sort((a, b) => a.w - b.w);
-      roads.filter(r => r.paved).forEach(r => stroke(r.pts, r.w + 1.4, '#4d4a45'));
-      roads.forEach(r => stroke(r.pts, r.w, r.c));
-      ctx.globalAlpha = 1;
-    }
-
-    // football pitch markings: touchlines and halfway line (goals are 3D, see props.ts)
-    for (const el of data.elements) {
-      const t = el.tags || {};
-      if (t.leisure !== 'pitch' || (t.sport && !/soccer|football/.test(t.sport))) continue;
-      const p = polygons(P, el)[0];
-      if (!p) continue;
-      const b = obb(p.outer);
-      if (b.long < 18) continue;
-      const c = Math.cos(b.angle), s2 = Math.sin(b.angle), hl = b.long / 2 - 1, hw = b.short / 2 - 1;
-      const pt = (u: number, v: number): XY => [b.cx + u * c - v * s2, b.cy + u * s2 + v * c];
-      ctx.save(); ctx.globalAlpha = 0.85;
-      stroke([pt(-hl, -hw), pt(hl, -hw), pt(hl, hw), pt(-hl, hw), pt(-hl, -hw)], 0.15, '#f4f6f2');
-      stroke([pt(0, -hw), pt(0, hw)], 0.15, '#f4f6f2');
-      ctx.beginPath(); const [mx, my] = px(pt(0, 0)); ctx.arc(mx, my, Math.min(9.15, hw * 0.4) * k, 0, Math.PI * 2);
-      ctx.lineWidth = Math.max(0.15 * k, 1); ctx.strokeStyle = '#f4f6f2'; ctx.stroke();
-      ctx.restore();
-    }
+    ctx.globalAlpha = photo ? 0.85 : 1;
+    if (waterPolys.length) fill(waterPolys, WATER);
+    waterLines.forEach(l => stroke(l.pts, l.w, WATER));
+    roads.sort((a, b) => a.w - b.w);
+    roads.filter(r => r.paved).forEach(r => stroke(r.pts, r.w + 1.4, '#4d4a45'));
+    roads.forEach(r => stroke(r.pts, r.w, r.c));
+    ctx.globalAlpha = 1;
 
     // contact shadow under every building so houses feel planted, not floating
     ctx.save(); ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = 2.5 * k;
@@ -916,20 +726,7 @@ export class MapEngine {
     const tex = new THREE.CanvasTexture(cv);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
-
-    // paved roads, for keeping them ploughed when the ground is under snow
-    const MS = 2048, mc = document.createElement('canvas'); mc.width = mc.height = MS;
-    const mctx = mc.getContext('2d')!, mk = MS / (2 * R);
-    mctx.fillStyle = '#000'; mctx.fillRect(0, 0, MS, MS);
-    mctx.strokeStyle = '#fff'; mctx.lineCap = mctx.lineJoin = 'round';
-    for (const r of roads) {
-      if (!r.paved) continue;
-      mctx.beginPath();
-      r.pts.forEach(([x, y], i) => { const a = (x + R) * mk, b = (R - y) * mk; if (i) mctx.lineTo(a, b); else mctx.moveTo(a, b); });
-      mctx.lineWidth = Math.max(1, r.w * mk); mctx.stroke();
-    }
-    const roadMask = new THREE.CanvasTexture(mc);
-    return { tex, roadMask, forests, sample, roofTints };
+    return { tex, forests, sample, roofTints };
   }
 
   /** Low-res copy of the photo texture for sampling roof and tree colors. */
@@ -952,29 +749,7 @@ export class MapEngine {
 
 
 
-  // ---------- labels ----------
-
-  private setLabels(items: Omit<Label, 'el'>[]) {
-    this.dom.labels.innerHTML = '';
-    this.labels = items.map(it => {
-      const el = document.createElement('div');
-      el.className = 'label ' + it.kind; el.textContent = it.name;
-      this.dom.labels.appendChild(el);
-      return { ...it, el };
-    });
-  }
-  private pv = new THREE.Vector3();
-  private updateLabels() {
-    const { clientWidth: W, clientHeight: Hh } = this.dom.container;
-    for (const l of this.labels) {
-      this.pv.set(l.x, l.h, -l.y).project(this.camera);
-      const vis = this.pv.z < 1 && Math.abs(this.pv.x) < 1.05 && Math.abs(this.pv.y) < 1.05;
-      l.el.style.opacity = vis ? '1' : '0';
-      if (vis) l.el.style.transform = `translate(${(this.pv.x + 1) / 2 * W}px,${(1 - this.pv.y) / 2 * Hh}px) translate(-50%,-100%)`;
-    }
-  }
-
-  // ---------- hover names ----------
+  // ---------- raycasting ----------
 
   private ray = new THREE.Raycaster();
   private ndc = new THREE.Vector2();
@@ -990,55 +765,42 @@ export class MapEngine {
     const x = this.hit.x, y = -this.hit.z;
     return Math.abs(x) < this.R && Math.abs(y) < this.R ? [x, y] : null;
   }
-  private lookup([x, y]: XY): Named | null {
-    for (const b of this.named.buildings) if (inPoly(x, y, b.p)) return { name: b.name || b.kind, kind: b.name ? b.kind : '' };
-    let best: Named | null = null, bd = Infinity;
-    for (const r of this.named.roads) { const d = segDist(x, y, r.pts) - r.w / 2; if (d < 5 && d < bd) { bd = d; best = r; } }
-    if (best) return best;
-    for (const a of this.named.areas) if (a.polys.some(p => inPoly(x, y, p))) return a;
-    return null;
-  }
-  // ---------- follow cam ----------
+  // ---------- roof & panel clicking ----------
 
-  private vehicleAt(e: PointerEvent | MouseEvent) {
-    const meshes: THREE.Object3D[] = [];
-    if (this.trafficOn) {
-      this.traffic?.group.children.forEach(m => m.visible && meshes.push(m));
-      this.railway?.group.children.forEach(m => m.userData.vehicle && m.visible && meshes.push(m));
+  /** Find a building near the searched address center (within `maxDist` m), for auto-analyzing on search. */
+  pickCenterBuilding(maxDist = 28): { p: Poly; name: string; kind: string } | null {
+    for (const b of this.named.buildings) {
+      if (inPoly(0, 0, b.p)) return { p: b.p, name: b.name, kind: b.kind };
     }
-    if (!meshes.length) return null;
+    let best: (typeof this.named.buildings)[number] | null = null, bd = maxDist;
+    for (const b of this.named.buildings) {
+      const d = segDist(0, 0, b.p.outer);
+      if (d < bd) { bd = d; best = b; }
+    }
+    return best ? { p: best.p, name: best.name, kind: best.kind } : null;
+  }
+
+  /** Hit-test rendered solar panels on the currently selected roof. */
+  private panelAt(e: PointerEvent): number | null {
+    if (!this.panelMeshes.size) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.ndc.set((e.clientX - rect.left) / rect.width * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     this.ray.setFromCamera(this.ndc, this.camera);
-    // a little forgiving: cars are small from far away
-    const hit = this.ray.intersectObjects(meshes, false)[0];
-    if (hit) return hit.object.userData.vehicle as { kind: 'car'; car: Car; name: string } | { kind: 'train'; train: Train };
-    let best: THREE.Object3D | null = null, bestD = Infinity;
-    for (const m of meshes) {
-      const d = this.ray.ray.distanceToPoint(m.position), dist = m.position.distanceTo(this.camera.position);
-      if (d < Math.max(3, dist * 0.012) && d < bestD) { bestD = d; best = m; }
-    }
-    return best?.userData.vehicle ?? null;
+    const hit = this.ray.intersectObjects([...this.panelMeshes.values()], false)[0];
+    return hit && typeof hit.object.userData.panelId === 'number' ? hit.object.userData.panelId : null;
   }
 
   private onClick = (e: PointerEvent) => {
     const d = this.downAt; this.downAt = null;
     if (!d || e.button !== 0 || Math.hypot(e.clientX - d[0], e.clientY - d[1]) > 6) return;
-    if (this.solarMode) {
-      const b = this.buildingAt(e);
-      if (b) { this.setHover(null); this.flyToBuilding(b.p); this.onSolarPick?.({ p: b.p, name: b.name, kind: b.kind }); }
+    const pid = this.panelAt(e);
+    if (pid !== null) {
+      this.onPanelToggle?.(pid);
       return;
     }
-    const v = this.vehicleAt(e);
-    if (v) this.startFollow(v);
-    else {
-      this.stopFollow();
-      // no hover on touch screens: a tap shows what is there, for a few seconds
-      if (e.pointerType === 'touch') {
-        this.showTip(e, false);
-        clearTimeout(this.tipTimer);
-        this.tipTimer = setTimeout(this.hideTip, 3500);
-      }
+    if (this.solarMode && this.solarCtx?.surface) {
+      const b = this.buildingAt(e);
+      if (b) { this.setHover(null); this.flyToBuilding(b.p); this.onSolarPick?.({ p: b.p, name: b.name, kind: b.kind }); }
     }
   };
 
@@ -1048,7 +810,6 @@ export class MapEngine {
   setSolarMode(on: boolean) {
     this.solarMode = on;
     this.renderer.domElement.style.cursor = on ? 'crosshair' : '';
-    this.hideTip();
     if (!on) { this.clearSolar(); this.setHover(null); }
   }
 
@@ -1088,7 +849,7 @@ export class MapEngine {
   }
 
   /** Bring a building into view from above, keeping the direction the camera looks from. */
-  private flyToBuilding(p: Poly) {
+  flyToBuilding(p: Poly) {
     const xs = p.outer.map(q => q[0]), ys = p.outer.map(q => q[1]);
     const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
     const size = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
@@ -1122,7 +883,7 @@ export class MapEngine {
    * the mean of the laser cells that land on it. The map's footprint and roof model can differ from the real
    * roof (offset, turned), so per-cell colours would cut across the drawn sides; one colour per side reads clearly.
    */
-  showSolar(r: SolarResult, p: Poly): PanelLayout | null {
+  showSolar(r: SolarResult, p: Poly, allBlack = false): PanelLayout | null {
     this.clearSolar();
     if (!this.world) return null;
     const tris = this.ownRoof(p);
@@ -1142,26 +903,36 @@ export class MapEngine {
     // which side each laser cell lands on, from straight above
     const shell = new THREE.Mesh(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(tris, 3)), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
     const down = new THREE.Raycaster(), from = new THREE.Vector3(), DOWN = new THREE.Vector3(0, -1, 0);
+    const sideFacetCounts = sides.map(() => new Map<number, number>());
     for (const q of r.quads) {
       const x = q.corners.reduce((s, v) => s + v[0], 0) / 4, y = q.corners.reduce((s, v) => s + v[1], 0) / 4;
       from.set(x, 1e4, -y); down.set(from, DOWN);
       const hit = down.intersectObject(shell, false)[0];
       if (hit?.faceIndex == null) continue;
-      const sd = sides[side[hit.faceIndex]];
+      const sk = side[hit.faceIndex];
+      const sd = sides[sk];
       sd.sum += q.kwh; sd.cnt++;
+      sideFacetCounts[sk].set(q.facet, (sideFacetCounts[sk].get(q.facet) ?? 0) + 1);
     }
-    // a side no cell landed on (overhangs, a footprint bigger than the house): the real roof side facing the same way
+    // match each drawn side to its closest real LiDAR facet (for monthly irradiance & hourly capture prices)
     const facetN = r.facets.map(f => {
       const az = f.azimuth * Math.PI / 180, ti = f.tilt * Math.PI / 180;
       return new THREE.Vector3(Math.sin(az) * Math.sin(ti), Math.cos(ti), -Math.cos(az) * Math.sin(ti));
     });
-    const kwhOf = sides.map(sd => {
-      if (sd.cnt >= 3) return sd.sum / sd.cnt;
-      let best = -2, v = NaN;
-      r.facets.forEach((f, i) => { const dot = facetN[i].dot(sd.n); if (f.cells > 0 && dot > best) { best = dot; v = f.kwhM2; } });
-      return v;
+    const matchedFacet: (Facet | null)[] = sides.map((sd, sk) => {
+      const counts = sideFacetCounts[sk];
+      if (counts.size) {
+        let bestF = -1, bestC = 0;
+        for (const [fi, cnt] of counts) if (cnt > bestC && r.facets[fi]?.cells > 0) { bestC = cnt; bestF = fi; }
+        if (bestF >= 0) return r.facets[bestF];
+      }
+      let best = -2, picked: Facet | null = null;
+      r.facets.forEach((f, i) => { const dot = facetN[i].dot(sd.n); if (f.cells > 0 && dot > best) { best = dot; picked = f; } });
+      return picked;
     });
-    // one mesh per side, plain colour (a little darker the steeper it is, so neighbouring sides stay apart)
+    const kwhOf = sides.map((sd, sk) => (sd.cnt >= 3 ? sd.sum / sd.cnt : (matchedFacet[sk]?.kwhM2 ?? NaN)));
+
+    // one mesh per side, plain heatmap colour
     const group = new THREE.Group(), lift = 0.1;
     sides.forEach((sd, k) => {
       const pos: number[] = [];
@@ -1169,7 +940,6 @@ export class MapEngine {
         pos.push(tris[t * 9 + v] + sd.n.x * lift, tris[t * 9 + v + 1] + sd.n.y * lift, tris[t * 9 + v + 2] + sd.n.z * lift);
       }
       const kwh = kwhOf[k], [r0, g0, b0] = Number.isFinite(kwh) ? heat(kwh) : [0.6, 0.6, 0.6], shade = 0.8 + 0.2 * sd.n.y;
-      // normals too: the ambient-occlusion pass reads them, and turns a mesh without them black
       const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
       geo.computeVertexNormals();
       const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: new THREE.Color(r0 * shade, g0 * shade, b0 * shade), side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
@@ -1192,27 +962,47 @@ export class MapEngine {
       }
       return best;
     };
-    // the footprint's longest edge: how panels line up on a flat roof
     let along = new THREE.Vector3(1, 0, 0), longest = 0;
     for (let i = 0; i < p.outer.length; i++) {
       const [x0, y0] = p.outer[i], [x1, y1] = p.outer[(i + 1) % p.outer.length], l = Math.hypot(x1 - x0, y1 - y0);
       if (l > longest) { longest = l; along = new THREE.Vector3(x1 - x0, 0, -(y1 - y0)).normalize(); }
     }
-    const panels: { corners: THREE.Vector3[]; n: THREE.Vector3; sideways: boolean }[] = [];
-    let kwhTotal = 0;
+
+    const activeMat = this.activePanelMat = new THREE.MeshStandardMaterial({
+      map: panelTexture(allBlack), metalness: 0.35, roughness: 0.28, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6,
+    });
+    this.offPanelMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff', transparent: true, opacity: 0.22, depthWrite: false, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -5,
+    });
+    const blockedMat = this.blockedPanelMat = new THREE.MeshBasicMaterial({
+      color: '#ff5a36', transparent: true, opacity: 0.38, depthWrite: false, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -5,
+    });
+
+    const allPanels: RoofPanelItem[] = [];
+    const defaultDisabled: number[] = [];
+    const layoutSides: RoofSideLayout[] = [];
+    let nextPanelId = 0;
+    let blockedCount = 0;
+    const surf = this.solarCtx?.surface ?? null;
+    const proj = this.solarCtx?.P ?? null;
+
     sides.forEach((sd, k) => {
-      // plane frame: V up the slope (along the long edge on a flat roof), U across it
       const V = UP.clone().addScaledVector(sd.n, -sd.n.dot(UP));
       if (V.length() < 0.05) V.copy(along).addScaledVector(sd.n, -sd.n.dot(along));
       V.normalize();
       const U = new THREE.Vector3().crossVectors(V, sd.n).normalize();
       const O = new THREE.Vector3();
       const flat: number[][] = [];
+      let sideArea = 0;
       for (let t = 0; t < nT; t++) if (side[t] === k) {
         if (!flat.length) O.fromArray(tris, t * 9);
         const tri: number[] = [];
         for (let v = 0; v < 9; v += 3) { a.fromArray(tris, t * 9 + v).sub(O); tri.push(a.dot(U), a.dot(V)); }
         flat.push(tri);
+        sideArea += Math.abs((tri[2] - tri[0]) * (tri[5] - tri[1]) - (tri[4] - tri[0]) * (tri[3] - tri[1])) / 2;
       }
       const at = (u: number, v: number) => O.clone().addScaledVector(U, u).addScaledVector(V, v);
       const yieldOf = (rc: Rect) => {
@@ -1223,30 +1013,122 @@ export class MapEngine {
         }
         return cnt >= 3 ? sum / cnt : kwhOf[k];
       };
-      const ok = (rc: Rect) => {
-        // not under another part of the roof: from above, the first roof hit is this side, at this height
+      // Geometry-only fit: every physically valid slot on a sunlit side becomes clickable
+      const fitsGeom = (rc: Rect) => {
         const c3 = at(rc.u + rc.w / 2, rc.v + rc.h / 2);
         from.set(c3.x, 1e4, c3.z); down.set(from, DOWN);
         const hit = down.intersectObject(shell, false)[0];
-        if (hit?.faceIndex == null || side[hit.faceIndex] !== k || Math.abs(hit.point.y - c3.y) > 0.3) return false;
-        return yieldOf(rc) >= PANEL.minShare * r.ideal;
+        return !(hit?.faceIndex == null || side[hit.faceIndex] !== k || Math.abs(hit.point.y - c3.y) > 0.3);
       };
-      for (const rc of layoutPanels(flat, ok)) {
-        kwhTotal += yieldOf(rc) * PANEL_AREA * PANEL.efficiency * (1 - PANEL.losses);
-        panels.push({ corners: [at(rc.u, rc.v), at(rc.u + rc.w, rc.v), at(rc.u + rc.w, rc.v + rc.h), at(rc.u, rc.v + rc.h)], n: sd.n, sideways: rc.w > rc.h });
+
+      const sideSunOk = Number.isFinite(kwhOf[k]) && kwhOf[k] >= PANEL.minShare * r.ideal * 0.85;
+      const rects = sideSunOk ? layoutPanels(flat, fitsGeom) : [];
+
+      // Baseline height delta between LiDAR surface and modelled roof on this side, to detect real protrusions (chimneys/vents/branches)
+      let baseDelta = 0;
+      if (surf && proj && rects.length) {
+        const deltas: number[] = [];
+        for (const rc of rects) {
+          const c3 = at(rc.u + rc.w / 2, rc.v + rc.h / 2);
+          const lh = surf.at(...proj.unproj(c3.x, -c3.z));
+          if (lh > 1.5) deltas.push(lh - (c3.y - this.H(c3.x, -c3.z)));
+        }
+        if (deltas.length) { deltas.sort((x, y) => x - y); baseDelta = deltas[deltas.length >> 1]; }
+      }
+      const isObstructed = (rc: Rect) => {
+        if (!surf || !proj) return false;
+        let maxProtrusion = 0;
+        for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) {
+          const q = at(rc.u + rc.w * (i + 0.5) / 2, rc.v + rc.h * (j + 0.5) / 2);
+          const lh = surf.at(...proj.unproj(q.x, -q.z));
+          if (lh > 1.5) maxProtrusion = Math.max(maxProtrusion, (lh - (q.y - this.H(q.x, -q.z))) - baseDelta);
+        }
+        return maxProtrusion > 0.75;
+      };
+
+      const sidePanels: RoofPanelItem[] = [];
+      for (const rc of rects) {
+        const pid = nextPanelId++;
+        const irr = yieldOf(rc);
+        const validIrr = Number.isFinite(irr) ? irr : 0;
+        const obs = isObstructed(rc);
+        const lowSun = validIrr < PANEL.minShare * r.ideal;
+        const blocked: RoofPanelItem['blocked'] = obs ? 'obstacle' : lowSun ? 'shade' : undefined;
+        const item: RoofPanelItem = { id: pid, sideId: k, irradiance: validIrr, blocked };
+        sidePanels.push(item);
+        allPanels.push(item);
+        if (blocked) {
+          defaultDisabled.push(pid);
+          this.blockedPanels.add(pid);
+          blockedCount++;
+        }
+        const mesh = makeSinglePanelMesh(
+          [at(rc.u, rc.v), at(rc.u + rc.w, rc.v), at(rc.u + rc.w, rc.v + rc.h), at(rc.u, rc.v + rc.h)],
+          sd.n, rc.w > rc.h, pid, blocked ? blockedMat : activeMat,
+        );
+        if (blocked) mesh.castShadow = false;
+        this.panelMeshes.set(pid, mesh);
+        group.add(mesh);
+      }
+      const mf = matchedFacet[k];
+      const tilt = Math.acos(THREE.MathUtils.clamp(sd.n.y, -1, 1)) * 180 / Math.PI;
+      const azimuth = tilt < 3 ? 180 : ((Math.atan2(sd.n.x, -sd.n.z) * 180 / Math.PI) % 360 + 360) % 360;
+      if (sideArea >= 3 && mf) {
+        layoutSides.push({
+          id: k,
+          tilt,
+          azimuth,
+          area: sideArea,
+          kwhM2: Number.isFinite(kwhOf[k]) ? kwhOf[k] : mf.kwhM2,
+          sunHours: mf.sunHours,
+          shade: mf.shade,
+          monthlyKwhM2: mf.monthlyKwhM2,
+          captureOre: mf.captureOre,
+          monthlyCaptureOre: mf.monthlyCaptureOre,
+          panels: sidePanels,
+        });
       }
     });
     shell.geometry.dispose(); (shell.material as THREE.Material).dispose();
-    if (panels.length) group.add(panelMesh(panels));
     this.world.add(group);
     this.solarMesh = group;
-    return { panels: panels.length, kwp: panels.length * PANEL.watts / 1000, kwh: kwhTotal };
+    layoutSides.sort((x, y) => y.kwhM2 - x.kwhM2);
+    return {
+      sides: layoutSides,
+      panels: allPanels,
+      defaultDisabled,
+      defaultCount: allPanels.length - defaultDisabled.length,
+      blockedCount,
+    };
+  }
+
+  /** Update 3D appearance of panels when the user toggles panels/sides or changes panel tier. */
+  updatePanels(disabled: Set<number>, allBlack: boolean) {
+    if (!this.activePanelMat || !this.offPanelMat || !this.blockedPanelMat) return;
+    const tex = panelTexture(allBlack);
+    if (this.activePanelMat.map !== tex) {
+      this.activePanelMat.map = tex;
+      this.activePanelMat.needsUpdate = true;
+    }
+    for (const [id, mesh] of this.panelMeshes) {
+      const off = disabled.has(id);
+      mesh.material = off ? (this.blockedPanels.has(id) ? this.blockedPanelMat : this.offPanelMat) : this.activePanelMat;
+      mesh.castShadow = !off;
+    }
   }
 
   clearSolar() {
     if (!this.solarMesh) return;
     this.solarMesh.removeFromParent();
-    this.solarMesh.traverse(o => { const m = o as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material | undefined)?.dispose(); });
+    this.solarMesh.traverse(o => { const m = o as THREE.Mesh; m.geometry?.dispose(); });
+    this.activePanelMat?.dispose();
+    this.offPanelMat?.dispose();
+    this.blockedPanelMat?.dispose();
+    this.activePanelMat = null;
+    this.offPanelMat = null;
+    this.blockedPanelMat = null;
+    this.panelMeshes.clear();
+    this.blockedPanels.clear();
     this.solarMesh = null;
   }
 
@@ -1315,7 +1197,7 @@ export class MapEngine {
     if (!g.moved) {
       if (!this.downAt || Math.hypot(e.clientX - this.downAt[0], e.clientY - this.downAt[1]) < 4) return;
       g.moved = true;
-      this.fly = null; this.stopFollow(); this.onUserInteract?.(); this.hideTip();
+      this.fly = null; this.onUserInteract?.();
       this.renderer.domElement.style.cursor = 'grabbing';
     }
     this.plane.constant = -g.p.y;
@@ -1359,10 +1241,10 @@ export class MapEngine {
   }
 
   private applyGlide(dt: number) {
-    if (this.grab || this.follow || this.glide.lengthSq() < 0.25) {
+    if (this.grab || this.glide.lengthSq() < 0.25) {
       if (!this.grab) this.glide.set(0, 0, 0);
       // settle the view centre back onto the terrain once the map is let go
-      if (!this.grab && !this.follow && !this.fly) this.seatTarget(dt);
+      if (!this.grab && !this.fly) this.seatTarget(dt);
       return;
     }
     this.shiftView(this.glide.clone().multiplyScalar(dt));
@@ -1387,7 +1269,6 @@ export class MapEngine {
   private static keyOf = (e: KeyboardEvent) => e.key.length === 1 ? e.key.toLowerCase() : e.key;
 
   private onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') return this.stopFollow();
     const el = e.target as HTMLElement | null;
     if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
     const k = MapEngine.keyOf(e);
@@ -1396,10 +1277,8 @@ export class MapEngine {
     const fresh = !this.held.has(k);
     this.held.add(k);
     this.shift = e.shiftKey;
-    if (this.follow) this.stopFollow();
     this.fly = null;
     this.onUserInteract?.();
-    // a quick tap is released before the next frame: give each fresh press a small step of its own
     if (fresh) this.applyKeys(0.08);
   };
   private onKeyUp = (e: KeyboardEvent) => { this.held.delete(MapEngine.keyOf(e)); this.shift = e.shiftKey; };
@@ -1411,7 +1290,7 @@ export class MapEngine {
    * Shift+arrows orbit / tilt, +/- zoom.
    */
   private applyKeys(dt: number) {
-    if (!this.held.size || this.follow) return;
+    if (!this.held.size) return;
     const h = this.held, target = this.controls.target, cam = this.camera.position;
     const offset = cam.clone().sub(target), dist = offset.length();
     const ax = (h.has('ArrowRight') ? 1 : 0) - (h.has('ArrowLeft') ? 1 : 0);
@@ -1448,84 +1327,21 @@ export class MapEngine {
     }
   }
 
-  get following() { return !!this.follow; }
-
-  private startFollow(v: { kind: 'car'; car: Car; name: string } | { kind: 'train'; train: Train }) {
-    const up = new THREE.Vector3(0, 1, 0);
-    const dirOf = (o: THREE.Object3D) => new THREE.Vector3(1, 0, 0).applyAxisAngle(up, o.rotation.y);
-    const size = (m: THREE.Mesh) => { m.geometry.computeBoundingBox(); return m.geometry.boundingBox!; };
-    if (v.kind === 'car') {
-      const c = v.car, bb = size(c.mesh);
-      // ~2.5 m behind the rear bumper and ~1.6 m above the roof
-      const back = bb.max.x + 2.5, upBy = bb.max.y + 1.6;
-      this.follow = { name: v.name, hudAt: 0, pose: () => ({ pos: c.mesh.position, fwd: dirOf(c.mesh), kmh: c.v * 3.6, back, up: upBy }) };
-    } else {
-      const t = v.train, rail = this.railway;
-      this.follow = {
-        name: t.name, hudAt: 0,
-        // just behind and above the leading car, looking down the line
-        pose: () => rail?.trains.includes(t) && t.meshes[0].visible
-          ? { pos: t.meshes[0].position, fwd: dirOf(t.meshes[0]), kmh: t.v * 3.6, back: t.cars[0].len / 2 + 3, up: size(t.meshes[0]).max.y + 2.6 }
-          : null,
-      };
-    }
-    this.fly = null;
-    this.hideTip();
-    this.followLook.copy(this.controls.target);
-    this.onFollow?.(this.follow.name, 0);
-  }
-
-  stopFollow() {
-    if (!this.follow) return;
-    this.follow = null;
-    this.controls.target.copy(this.followLook);
-    this.onFollowEnd?.();
-  }
-
-  private updateFollow(dt: number, now: number) {
-    const f = this.follow!, p = f.pose();
-    if (!p) return this.stopFollow();
-    const want = p.pos.clone().addScaledVector(p.fwd, -p.back).add(new THREE.Vector3(0, p.up, 0));
-    const look = p.pos.clone().addScaledVector(p.fwd, 14).add(new THREE.Vector3(0, 1.2, 0));
-    const k = 1 - Math.exp(-dt * 6);
-    this.camera.position.lerp(want, k);
-    this.followLook.lerp(look, k);
-    this.camera.lookAt(this.followLook);
-    this.controls.target.copy(this.followLook);
-    if (now - f.hudAt > 120) { f.hudAt = now; this.onFollow?.(f.name, p.kmh); }
-  }
-
-  private hideTip = () => this.dom.tip.classList.remove('on');
-  private tipTimer: ReturnType<typeof setTimeout> | undefined;
   private onPointerMove = (e: PointerEvent) => {
-    if (e.buttons) return this.hideTip();
-    if (e.pointerType === 'touch') return;
-    clearTimeout(this.tipTimer);
-    if (this.solarMode) {
+    if (e.buttons || e.pointerType === 'touch') return;
+    if (this.solarMode && this.solarCtx?.surface) {
       cancelAnimationFrame(this.tipRaf);
       this.tipRaf = requestAnimationFrame(() => {
+        const pid = this.panelAt(e);
+        if (pid !== null) {
+          this.setHover(null);
+          this.renderer.domElement.style.cursor = 'pointer';
+          return;
+        }
         const b = this.buildingAt(e);
         this.setHover(b?.p ?? null);
-        this.renderer.domElement.style.cursor = b ? 'pointer' : 'crosshair';
+        this.renderer.domElement.style.cursor = b ? 'pointer' : '';
       });
-      return;
     }
-    this.showTip(e, true);
   };
-  /** The name of what is under the pointer (a vehicle only when `vehicles`), next to it. */
-  private showTip(e: PointerEvent, vehicles: boolean) {
-    cancelAnimationFrame(this.tipRaf);
-    this.tipRaf = requestAnimationFrame(() => {
-      const v = this.follow || !vehicles || this.solarMode ? null : this.vehicleAt(e);
-      if (vehicles) this.renderer.domElement.style.cursor = v ? 'pointer' : this.solarMode ? 'crosshair' : '';
-      const veh = v && { name: v.kind === 'car' ? v.name : v.train.name, kind: 'Click to follow' };
-      const p = veh ? null : this.groundAt(e), f = veh || (p && this.lookup(p)), tip = this.dom.tip;
-      if (!f) return this.hideTip();
-      tip.replaceChildren();
-      const b = document.createElement('b'); b.textContent = f.name; tip.append(b);
-      if (f.kind) { const s = document.createElement('span'); s.textContent = f.kind; tip.append(s); }
-      tip.style.transform = `translate(${Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8)}px,${e.clientY + 16}px)`;
-      tip.classList.add('on');
-    });
-  }
 }

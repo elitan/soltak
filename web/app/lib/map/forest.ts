@@ -3,7 +3,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { rand } from './geo';
-import { seasonalFoliage } from './season';
 
 /** One tree: local position (x east, y north), height and crown radius in meters. */
 export type TreeSpec = { x: number; y: number; h: number; r: number };
@@ -158,8 +157,6 @@ export class Forest {
   private mats = [material(leafTexture('needle')), material(leafTexture('leaf')), material()];
 
   constructor(trees: TreeSpec[], H: Height, sample: Sample | null) {
-    seasonalFoliage(this.mats[0], 'needle');
-    seasonalFoliage(this.mats[1], 'leaf');
     // spruce vs broadleaf from the aerial photo: spruce canopies read darker from above
     const photo = trees.map(t => sample?.(t.x, t.y, 1) ?? null);
     const light = photo.map(c => c ? c.getHSL({ h: 0, s: 0, l: 0 }).l : NaN);

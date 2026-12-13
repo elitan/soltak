@@ -1,6 +1,5 @@
 import { rand } from './geo';
 
-export type MapStyle = 'illustrated' | 'hybrid' | 'satellite';
 
 export const ROAD: Record<string, [number, string]> = {
   motorway: [12, '#555'], trunk: [11, '#555'], primary: [10, '#5b5b5b'], secondary: [8, '#666'], tertiary: [7, '#6e6e6e'],

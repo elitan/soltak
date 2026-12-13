@@ -44,7 +44,7 @@ const FLAT_TYPES = /^(industrial|warehouse|retail|commercial|office|supermarket|
 export function roofSpec(t: Record<string, string>, box: OBB, rectangularity: number): RoofSpec {
   const b = t.building, lv = parseFloat(t['building:levels']), h = parseFloat(t.height);
   const shape = t['roof:shape'];
-  let type: RoofType = Math.random() < 0.8 ? 'gabled' : 'hipped', pitch = rand(34, 42), eave = rand(3.2, 4.2);
+  let type: RoofType = 'gabled', pitch = 30, eave = 3.2;
 
   if (b === 'church' || b === 'chapel' || t.amenity === 'place_of_worship') { pitch = 48; eave = 8; type = 'gabled'; }
   else if (b === 'barn' || b === 'farm_auxiliary' || b === 'stable' || b === 'cowshed') { pitch = rand(28, 34); eave = 4.5; type = 'gabled'; }
@@ -138,10 +138,20 @@ export function measureRoof(p: Poly, box: OBB, heightAt: (x: number, y: number) 
     for (let i = 0; i < n; i++) { const r = hs[i] - (a - b * d[i]); e += r * r; }
     return { a, b, rmse: Math.sqrt(e / n) };
   };
+  // Allow a small ridge offset (-2.5..+2.5 m) because OSM footprints are often 1–2 m off from Lantmäteriet LiDAR
+  const bestShift = (coord: number[]) => {
+    let best = fit(coord.map(Math.abs));
+    for (let sh = -2.5; sh <= 2.5; sh += 0.5) {
+      if (sh === 0) continue;
+      const cand = fit(coord.map(x => Math.abs(x - sh)));
+      if (cand.rmse < best.rmse) best = cand;
+    }
+    return best;
+  };
   const mean = hs.reduce((x, y) => x + y, 0) / n;
   const flat = { a: mean, b: 0, rmse: Math.sqrt(hs.reduce((e, h) => e + (h - mean) ** 2, 0) / n) };
-  const along = fit(vs.map(Math.abs));                     // ridge along the long axis
-  const across = fit(us.map(Math.abs));                    // ridge along the short axis
+  const along = bestShift(vs);                               // ridge along the long axis
+  const across = bestShift(us);                              // ridge along the short axis
   const hip = fit(us.map((u, i) => Math.max(Math.abs(vs[i]), Math.abs(u) - (L - S) / 2)));
 
   type Cand = { kind: 'flat' | 'gabled' | 'hipped'; f: typeof flat; half: number; rotate: boolean; penalty: number };
@@ -149,10 +159,10 @@ export function measureRoof(p: Poly, box: OBB, heightAt: (x: number, y: number) 
     { kind: 'flat', f: flat, half: 0, rotate: false, penalty: 0 },
     { kind: 'gabled', f: along, half: S / 2, rotate: false, penalty: 0.05 },
     { kind: 'gabled', f: across, half: L / 2, rotate: true, penalty: 0.08 },
-    { kind: 'hipped', f: hip, half: S / 2, rotate: false, penalty: 0.1 },
+    { kind: 'hipped', f: hip, half: S / 2, rotate: false, penalty: 0.12 },
   ];
   // pitched candidates must actually slope (8–60°) and not dip below a sensible eave
-  const ok = cands.filter(k => k.kind === 'flat' || (k.f.b > Math.tan(8 * Math.PI / 180) && k.f.b < Math.tan(60 * Math.PI / 180) && k.f.a - k.f.b * k.half > 2));
+  const ok = cands.filter(k => k.kind === 'flat' || (k.f.b > Math.tan(8 * Math.PI / 180) && k.f.b < Math.tan(60 * Math.PI / 180) && k.f.a - k.f.b * k.half > 1.2));
   const best = ok.reduce((x, y) => (y.f.rmse + y.penalty < x.f.rmse + x.penalty ? y : x));
   // a gable only wins if it clearly beats flat
   const pick = best.kind !== 'flat' && best.f.rmse > flat.rmse * 0.8 ? cands[0] : best;

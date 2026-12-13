@@ -1,238 +1,207 @@
-
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { LocalProjection, type OsmData } from '../lib/map/geo';
-import { MapEngine, type BuildStats } from '../lib/map/engine';
-import { fetchElevation, fetchImagery, fetchLaserTrees, fetchOSM, fetchSurface, geocode, lantmaterietEnabled, setLantmaterietEnabled, type Elevation, type Imagery, type LaserTrees, type Surface } from '../lib/map/sources';
-import type { MapStyle } from '../lib/map/styles';
-import { Segmented } from './Segmented';
+import { LocalProjection, type OsmData, type Poly } from '../lib/map/geo';
+import { MapEngine, type RoofSideLayout } from '../lib/map/engine';
+import { fetchElevation, fetchImagery, fetchLaserTrees, fetchOSM, fetchSurface, geocode, type Elevation, type Imagery, type LaserTrees, type Surface } from '../lib/map/sources';
 import { Loader, type StepKey, type StepState } from './Loader';
-import { PlaceCard, type Chip } from './PlaceCard';
 import { NavControls } from './NavControls';
-import { TimeControls } from './TimeControls';
 import { SolarPanel, type SolarState } from './SolarPanel';
 import { analyseRoof } from '../lib/map/solar';
-import { SEASONS, now, type Season } from '../lib/map/sun';
+import { zoneFromLat, type PanelTierId, type PriceZone } from '../lib/map/prices';
 
 type Loaded = { P: LocalProjection; data: OsmData; elev: Elevation | null; img: Imagery | null; laser: LaserTrees | null; surface: Surface | null; R: number; name: string };
 
-const RADII = [{ v: 1000, label: '2 km' }, { v: 1500, label: '3 km' }, { v: 2000, label: '4 km' }];
-const HILLS = [{ v: 1, label: '×1' }, { v: 2, label: '×2' }, { v: 4, label: '×4' }];
-const DATA = [{ v: 'hd', label: 'Lantmäteriet HD' }, { v: 'open', label: 'Open data only' }] as const;
-const STYLES: { v: MapStyle; label: string }[] = [{ v: 'illustrated', label: 'Illustrated' }, { v: 'hybrid', label: 'Hybrid' }, { v: 'satellite', label: 'Satellite' }];
+const RADIUS = 450; // 900 × 900 m neighborhood: fast load, full 150 m LiDAR shading coverage
 const NO_STEPS: Record<StepKey, StepState> = { geo: '', osm: '', dem: '', img: '', build: '' };
-const fmt = (n: number) => n.toLocaleString('en-US');
-
-type TreeInfo = { state: 'measuring' | 'laser' | 'estimated'; count: number; year?: string };
 
 export default function Hometown() {
   const containerRef = useRef<HTMLDivElement>(null);
-  const labelsRef = useRef<HTMLDivElement>(null);
-  const tipRef = useRef<HTMLDivElement>(null);
   const compassRef = useRef<SVGSVGElement>(null);
   const engineRef = useRef<MapEngine | null>(null);
   const loadedRef = useRef<Loaded | null>(null);
   const loadId = useRef(0);
-  const optsRef = useRef<{ hills: number; style: MapStyle }>({ hills: 2, style: 'hybrid' });
-  const hintTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const [place, setPlace] = useState('Mala, Hässleholm');
-  const [radius, setRadius] = useState(1500);
-  const [hills, setHills] = useState(2);
-  const [style, setStyle] = useState<MapStyle>('hybrid');
   const [busy, setBusy] = useState(false);
   const [loaderOpen, setLoaderOpen] = useState(true);
   const [steps, setSteps] = useState(NO_STEPS);
   const [error, setError] = useState('');
-  const [card, setCard] = useState<{ title: string; subtitle: string; chips: Chip[] } | null>(null);
-  const [trees, setTrees] = useState<TreeInfo | null>(null);
-  const [hint, setHint] = useState(false);
   const [photoCredit, setPhotoCredit] = useState(false);
-  const [traffic, setTraffic] = useState(true);
-  const [dataMode, setDataMode] = useState<'hd' | 'open'>('hd');
-  const [follow, setFollow] = useState<{ name: string; kmh: number } | null>(null);
-  const [solar, setSolar] = useState<SolarState | null>(null);
-  const [sunAvailable, setSunAvailable] = useState(false);
+
+  // Solar analysis & configurator state
+  const [solar, setSolar] = useState<SolarState>({ state: 'pick', ready: false });
+  const [zone, setZone] = useState<PriceZone>('SE4');
+  const [tierId, setTierId] = useState<PanelTierId>('standard');
+  const [consumptionKwh, setConsumptionKwh] = useState(15000);
+  const [battery, setBattery] = useState(false);
+  const [sunHour, setSunHour] = useState(13);
+  const [disabledPanels, setDisabledPanels] = useState<Set<number>>(() => new Set());
   const solarId = useRef(0);
-  // season and clock: from the link (?season=winter&time=14.5), else a summer day at 13:00; chosen = in the link
-  const [time, setTimeState] = useState<{ season: Season; hour: number; chosen: boolean }>(() => {
-    const q = new URLSearchParams(location.search), s = q.get('season') as Season | null, h = parseFloat(q.get('time') ?? '');
-    return s && SEASONS.includes(s) ? { season: s, hour: Number.isFinite(h) ? h % 24 : 13, chosen: true } : { season: 'summer', hour: 13, chosen: false };
-  });
-  const [playing, setPlaying] = useState(false);
+  const tierIdRef = useRef<PanelTierId>(tierId);
+  tierIdRef.current = tierId;
 
   const setStep = (k: StepKey, s: StepState) => setSteps(prev => ({ ...prev, [k]: s }));
 
-  const hideHint = useCallback(() => { setHint(false); clearTimeout(hintTimer.current); }, []);
-
-  const rebuild = useCallback((animate: boolean, opts: { hills: number; style: MapStyle }, measuring = false) => {
-    optsRef.current = opts;
-    const L = loadedRef.current, eng = engineRef.current;
-    if (!L || !eng) return;
-    const st: BuildStats = eng.build({ ...L, exag: opts.hills, style: opts.style }, animate);
-    setPhotoCredit(!!L.img && opts.style !== 'illustrated');
-    setSunAvailable(!!L.surface && !!L.elev?.tm);
-    setSolar(s => s && { state: 'pick' }); // a rebuild clears the painted roof
-    setTrees(t => st.treeSource === 'laser'
-      ? { state: 'laser', count: st.trees, year: L.laser?.year }
-      : { state: measuring || t?.state === 'measuring' ? 'measuring' : 'estimated', count: st.trees });
-    const parts = L.name.split(',').map(s => s.trim());
-    const km = (L.R * 2 / 1000).toFixed(0);
-    const chips: Chip[] = [
-      { color: '#a8452e', text: st.roofsMeasured ? `${fmt(st.buildings)} buildings · ${fmt(st.roofsMeasured)} roofs measured` : `${fmt(st.buildings)} buildings` },
-      { color: '#8a7a5c', text: `${km} × ${km} km` },
-      st.elevMin != null
-        ? { color: '#5a9ec9', text: `${st.elevMin}–${st.elevMax} m above sea` }
-        : { color: '#999', text: 'No elevation data' },
-    ];
-    if (L.elev) chips.push({ color: L.elev.source === 'lantmateriet' ? '#d9a521' : '#999', text: L.elev.source === 'lantmateriet' ? 'Terrain: Lantmäteriet 1 m' : 'Terrain: global 30 m' });
-    setCard({
-      title: parts[0],
-      subtitle: parts.slice(1).filter(p => !/^\d[\d ]*$/.test(p)).slice(0, 2).join(' · ') || 'Custom location',
-      chips,
-    });
+  const analyzeBuilding = useCallback(async (b: { p: Poly; name: string; kind: string }) => {
+    const eng = engineRef.current;
+    if (!eng?.solarCtx?.surface) return;
+    const id = ++solarId.current;
+    const name = b.name || (b.kind === 'House' || b.kind === 'Detached' ? 'Villa' : b.kind || 'Byggnad');
+    eng.clearSolar();
+    setDisabledPanels(new Set());
+    setSolar({ state: 'busy', name, step: 'Läser in taket från laserdata' });
+    try {
+      const result = await analyseRoof(eng.solarCtx, b.p, (step, f) => {
+        if (id === solarId.current) setSolar({ state: 'busy', name, step, f });
+      });
+      if (id !== solarId.current) return;
+      const layout = eng.showSolar(result, b.p, tierIdRef.current === 'allblack');
+      setDisabledPanels(new Set(layout?.defaultDisabled ?? []));
+      setSolar({ state: 'done', name, result, layout });
+    } catch (e) {
+      if (id === solarId.current) setSolar({ state: 'error', name, error: (e as Error).message });
+    }
   }, []);
 
-  const load = useCallback(async (q: string, R: number, opts: { hills: number; style: MapStyle }, keepView = false) => {
+  const rebuild = useCallback((animate: boolean, autoPick = false) => {
+    const L = loadedRef.current, eng = engineRef.current;
+    if (!L || !eng) return;
+    eng.build(L, animate);
+    setPhotoCredit(!!L.img);
+    const hasSun = !!L.surface && !!L.elev?.tm;
+    setSolar({ state: 'pick', ready: hasSun });
+    const [lat] = L.P.unproj(0, 0);
+    setZone(zoneFromLat(lat));
+    if (hasSun && autoPick) {
+      const centerB = eng.pickCenterBuilding(28);
+      if (centerB) {
+        eng.flyToBuilding(centerB.p);
+        void analyzeBuilding(centerB);
+      }
+    }
+  }, [analyzeBuilding]);
+
+  const load = useCallback(async (q: string) => {
     q = q.trim();
     if (!q) return;
     const id = ++loadId.current;
+    solarId.current++;
     history.replaceState(null, '', '#' + encodeURIComponent(q));
-    setBusy(true); setLoaderOpen(true); setError(''); setSteps(NO_STEPS); setCard(null); setTrees(null);
+    setBusy(true); setLoaderOpen(true); setError(''); setSteps(NO_STEPS);
+    setSolar({ state: 'pick', ready: false });
     let stage: StepKey = 'geo';
     try {
       setStep('geo', 'active');
       const [lat, lon, name] = await geocode(q);
       setStep('geo', 'done');
-      const P = new LocalProjection(lat, lon), b = P.bbox(R);
+      const P = new LocalProjection(lat, lon), b = P.bbox(RADIUS);
       stage = 'osm';
       setSteps(s => ({ ...s, osm: 'active', dem: 'active', img: 'active' }));
-      const t0 = performance.now();
-      const elevP = fetchElevation(b, R).then(f => { setStep('dem', 'done'); return f; }).catch(e => { console.warn(e); setStep('dem', 'fail'); return null; });
-      // Real trees (Sweden + Lantmäteriet login) are slow the first time. Don't block the map on them, and start them
-      // once elevation is in: both download from Lantmäteriet and would otherwise slow each other down.
-      // laser products: real trees + the height-above-ground grid that real roof shapes are measured from
+      const elevP = fetchElevation(b, RADIUS).then(f => { setStep('dem', 'done'); return f; }).catch(e => { console.warn(e); setStep('dem', 'fail'); return null; });
       const laserP = elevP.then(() => Promise.all([fetchLaserTrees(b), fetchSurface(b).catch(() => null)]))
         .then(([trees, surface]) => ({ trees, surface }))
-        .catch(e => { console.info('Estimated trees:', (e as Error).message); return null; });
+        .catch(e => { console.info('Laserdata saknas:', (e as Error).message); return null; });
       let laserDone = false;
-      laserP.finally(() => { laserDone = true; console.info(`[load] laser trees at ${Math.round(performance.now() - t0)} ms`); });
+      laserP.finally(() => { laserDone = true; });
       const [data, elev, img] = await Promise.all([
         fetchOSM(b).then(d => { setStep('osm', 'done'); return d; }),
         elevP,
-        fetchImagery(b, R).then(f => { setStep('img', 'done'); return f; }).catch(e => { console.warn(e); setStep('img', 'fail'); return null; }),
+        fetchImagery(b, RADIUS).then(f => { setStep('img', 'done'); return f; }).catch(e => { console.warn(e); setStep('img', 'fail'); return null; }),
       ]);
       stage = 'build'; setStep('build', 'active');
       await new Promise(r => setTimeout(r, 30));
       if (id !== loadId.current) return;
-      // if the trees were cached they're already here: build once with them
       const ready = laserDone ? await laserP : null;
-      loadedRef.current = { P, data, elev, img, laser: ready?.trees ?? null, surface: ready?.surface ?? null, R, name };
-      rebuild(!keepView, opts, !laserDone);
-      console.info(`[load] map shown at ${Math.round(performance.now() - t0)} ms (elevation: ${elev?.source ?? 'none'})`);
+      loadedRef.current = { P, data, elev, img, laser: ready?.trees ?? null, surface: ready?.surface ?? null, R: RADIUS, name };
+      rebuild(true, !!ready?.surface);
       setStep('build', 'done');
-      setTimeout(() => setLoaderOpen(false), 250);
-      setHint(true);
-      clearTimeout(hintTimer.current);
-      hintTimer.current = setTimeout(() => setHint(false), 9000);
+      setTimeout(() => setLoaderOpen(false), 220);
 
       if (!laserDone) {
         const laser = await laserP;
         const L = loadedRef.current;
-        if (id !== loadId.current || !L) return;
-        if (!laser) { setTrees(t => t && { ...t, state: 'estimated' }); return; }
+        if (id !== loadId.current || !L || !laser) return;
         L.laser = laser.trees; L.surface = laser.surface;
-        // rebuild once with real trees and measured roofs (keeps the camera where it is)
-        rebuild(false, optsRef.current);
+        rebuild(false, !!laser.surface);
       }
     } catch (e) {
       console.error(e);
       setStep(stage, 'fail');
-      setError((e as Error).message || 'Something went wrong.');
-      if (loadedRef.current) setTimeout(() => { setLoaderOpen(false); rebuild(false, opts); }, 3500);
+      setError((e as Error).message || 'Något gick fel vid hämtning av data.');
+      if (loadedRef.current) setTimeout(() => { setLoaderOpen(false); rebuild(false); }, 3500);
     } finally {
       if (id === loadId.current) setBusy(false);
     }
   }, [rebuild]);
 
-  const treeChip: Chip | null = trees && (
-    trees.state === 'laser' ? { color: '#3f7a3a', text: `${fmt(trees.count)} real trees · laser ${trees.year}` }
-    : trees.state === 'measuring' ? { color: '#3f7a3a', text: 'Measuring real trees…', pulse: true }
-    : { color: '#3f7a3a', text: `${fmt(trees.count)} trees (estimated)` });
-  const cardWithTrees = card && { ...card, chips: treeChip ? [card.chips[0], treeChip, ...card.chips.slice(1)] : card.chips };
-
-  // engine lifecycle + first load (from URL hash if present)
+  // Engine lifecycle + initial load
   useEffect(() => {
-    const eng = new MapEngine({ container: containerRef.current!, labels: labelsRef.current!, tip: tipRef.current!, compass: compassRef.current as unknown as HTMLElement });
-    eng.onUserInteract = hideHint;
-    eng.onFollow = (name, kmh) => { setFollow({ name, kmh }); setHint(false); };
-    eng.onFollowEnd = () => setFollow(null);
-    eng.onSolarPick = async b => {
-      const id = ++solarId.current, name = b.name || b.kind, ctx = eng.solarCtx;
-      eng.clearSolar();
-      if (!ctx) return;
-      setSolar({ state: 'busy', name, step: 'Reading the roof' });
-      try {
-        const result = await analyseRoof(ctx, b.p, (step, f) => { if (id === solarId.current) setSolar({ state: 'busy', name, step, f }); });
-        if (id !== solarId.current) return;
-        const layout = eng.showSolar(result, b.p);
-        setSolar({ state: 'done', name, result, layout });
-      } catch (e) {
-        if (id === solarId.current) setSolar({ state: 'error', name, error: (e as Error).message });
-      }
+    const eng = new MapEngine({ container: containerRef.current!, compass: compassRef.current as unknown as HTMLElement });
+    eng.onSolarPick = b => { void analyzeBuilding(b); };
+    eng.onPanelToggle = pid => {
+      setDisabledPanels(prev => {
+        const next = new Set(prev);
+        if (next.has(pid)) next.delete(pid); else next.add(pid);
+        return next;
+      });
     };
     engineRef.current = eng;
-    if (import.meta.env.DEV) (window as unknown as { hometown: MapEngine }).hometown = eng; // debug handle
+    if (import.meta.env.DEV) (window as unknown as { hometown: MapEngine }).hometown = eng;
     const fromHash = decodeURIComponent(location.hash.slice(1));
     const q = fromHash || 'Mala, Hässleholm';
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync the input with the shared link once on mount
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- sync input with URL hash on mount
     if (fromHash) setPlace(fromHash);
-    if (!lantmaterietEnabled()) setDataMode('open');
-    load(q, 1500, { hills: 2, style: 'hybrid' });
+    load(q);
     return () => { eng.dispose(); engineRef.current = null; };
-  }, [load, hideHint]);
+  }, [load, analyzeBuilding]);
 
-  // sun mode: small screens keep only the search, the map and the sun panel
-  useEffect(() => { document.body.classList.toggle('sun-mode', !!solar); }, [solar]);
-
-  // Esc leaves sun mode
+  // Sync 3D panel meshes when panels are toggled or panel tier changes
   useEffect(() => {
-    if (!solar) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { solarId.current++; engineRef.current?.setSolarMode(false); setSolar(null); } };
+    engineRef.current?.updatePanels(disabledPanels, tierId === 'allblack');
+  }, [disabledPanels, tierId]);
+
+  // Sync 3D sun hour for real-time shadow check
+  useEffect(() => {
+    engineRef.current?.setSunHour(sunHour);
+  }, [sunHour]);
+
+  // Esc clears active roof selection
+  useEffect(() => {
+    if (solar.state === 'pick') return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        solarId.current++;
+        engineRef.current?.clearSolar();
+        setDisabledPanels(new Set());
+        setSolar({ state: 'pick', ready: !!loadedRef.current?.surface });
+      }
+    };
     addEventListener('keydown', onKey);
     return () => removeEventListener('keydown', onKey);
-  }, [solar]);
+  }, [solar.state]);
 
-  // lighting follows the season and clock; the link remembers a chosen time (not while playing)
-  useEffect(() => { engineRef.current?.setTime(time.season, time.hour); }, [time]);
-  useEffect(() => {
-    if (playing) return;
-    const url = new URL(location.href);
-    if (time.chosen) { url.searchParams.set('season', time.season); url.searchParams.set('time', String(Math.round(time.hour * 100) / 100)); }
-    else { url.searchParams.delete('season'); url.searchParams.delete('time'); }
-    history.replaceState(null, '', url);
-  }, [time, playing]);
-  const setHour = useCallback((hour: number) => setTimeState(t => ({ ...t, hour, chosen: true })), []);
-  const setNow = () => {
-    setPlaying(false);
-    const P = loadedRef.current?.P;
-    const [lat, lon] = P ? P.unproj(0, 0) : [56, 14];
-    setTimeState({ ...now(lat, lon), chosen: true });
+  const toggleSide = (side: RoofSideLayout) => {
+    setDisabledPanels(prev => {
+      const next = new Set(prev);
+      const anyActive = side.panels.some(p => !next.has(p.id));
+      for (const p of side.panels) {
+        if (anyActive) next.add(p.id); else next.delete(p.id);
+      }
+      return next;
+    });
   };
 
-  const setSun = (on: boolean) => {
+  const clearSelection = () => {
     solarId.current++;
-    engineRef.current?.setSolarMode(on);
-    setSolar(on ? { state: 'pick' } : null);
-    if (on) { engineRef.current?.stopFollow(); setHint(false); }
+    engineRef.current?.clearSolar();
+    setDisabledPanels(new Set());
+    setSolar({ state: 'pick', ready: !!loadedRef.current?.surface });
   };
-
-  const toggleTraffic = () => { const on = !traffic; setTraffic(on); engineRef.current?.setTraffic(on); };
 
   const saveImage = () => {
     const url = engineRef.current?.screenshot();
     if (!url) return;
     const a = document.createElement('a');
-    a.download = (card?.title || 'map').replace(/[^\wåäöÅÄÖ-]+/g, '-') + '.png';
+    a.download = 'soltak-' + (place || 'analys').replace(/[^\wåäöÅÄÖ-]+/g, '-') + '.png';
     a.href = url; a.click();
   };
 
@@ -240,59 +209,20 @@ export default function Hometown() {
     <>
       <div ref={containerRef} className="map-canvas" />
       <div id="vignette" />
-      <div id="labels" ref={labelsRef} />
 
       <section id="top" className="glass">
         <div className="brand">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden><path d="M3 20 9 9l4 6 3-4 5 9z" /><circle cx="17" cy="6" r="2.2" /></svg>
-          Hometown <small>any place, in 3D</small>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          Soltak <small>Solanalys i 3D</small>
         </div>
-        <form className="search" onSubmit={e => { e.preventDefault(); (document.activeElement as HTMLElement)?.blur(); load(place, radius, { hills, style }); }}>
+        <form className="search" onSubmit={e => { e.preventDefault(); (document.activeElement as HTMLElement)?.blur(); load(place); }}>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-          <input value={place} onChange={e => setPlace(e.target.value)} placeholder="Search a place or lat, lon" autoComplete="off" spellCheck={false} aria-label="Place" />
-          <button className="btn" type="submit" disabled={busy}>Go</button>
+          <input value={place} onChange={e => setPlace(e.target.value)} placeholder="Sök adress eller ort i Sverige" autoComplete="off" spellCheck={false} aria-label="Adress eller ort" />
+          <button className="btn" type="submit" disabled={busy}>Sök</button>
         </form>
-        <div className="settings">
-          <div className="setting wide">
-            <label>Map style</label>
-            <Segmented options={STYLES} value={style} onChange={v => { setStyle(v); if (!busy) rebuild(false, { hills, style: v }); }} />
-          </div>
-          <div className="setting wide">
-            <label>Data</label>
-            <Segmented options={[...DATA]} value={dataMode} onChange={v => {
-              setDataMode(v);
-              setLantmaterietEnabled(v === 'hd');
-              const url = new URL(location.href);
-              if (v === 'hd') url.searchParams.delete('nolm'); else url.searchParams.set('nolm', '');
-              history.replaceState(null, '', url);
-              load(place, radius, { hills, style }, true); // same place, same camera: easy to compare
-            }} />
-          </div>
-          <TimeControls
-            season={time.season} hour={time.hour} playing={playing}
-            onSeason={season => setTimeState(t => ({ ...t, season, chosen: true }))}
-            onHour={setHour} onPlay={setPlaying} onNow={setNow}
-          />
-          <div className="setting">
-            <label>Area</label>
-            <Segmented options={RADII} value={radius} onChange={v => { setRadius(v); load(place, v, { hills, style }); }} />
-          </div>
-          <div className="setting">
-            <label>Relief</label>
-            <Segmented options={HILLS} value={hills} onChange={v => { setHills(v); if (!busy) rebuild(false, { hills: v, style }); }} />
-          </div>
-        </div>
       </section>
-
-      <PlaceCard card={cardWithTrees} />
-      {follow && (
-        <div id="follow" className="glass" role="status">
-          <span className="live" />
-          <span>Following <b>{follow.name}</b></span>
-          <span className="kmh">{Math.round(follow.kmh)} km/h</span>
-          <button className="btn ghost" onClick={() => engineRef.current?.stopFollow()}>Stop <kbd>Esc</kbd></button>
-        </div>
-      )}
 
       <NavControls
         compassRef={compassRef}
@@ -301,24 +231,33 @@ export default function Hometown() {
         onZoomOut={() => engineRef.current?.zoom(1.6)}
         onHome={() => engineRef.current?.home()}
         onShot={saveImage}
-        onTraffic={toggleTraffic}
-        traffic={traffic}
-        onSun={() => setSun(!solar)} sun={!!solar} sunAvailable={sunAvailable}
       />
-      {solar && <SolarPanel s={solar} onClose={() => setSun(false)} />}
+
+      <SolarPanel
+        s={solar}
+        zone={zone}
+        onZone={setZone}
+        tierId={tierId}
+        onTier={setTierId}
+        consumptionKwh={consumptionKwh}
+        onConsumption={setConsumptionKwh}
+        battery={battery}
+        onBattery={setBattery}
+        sunHour={sunHour}
+        onSunHour={setSunHour}
+        disabledPanels={disabledPanels}
+        onToggleSide={toggleSide}
+        onResetPanels={() => setDisabledPanels(new Set(solar.state === 'done' ? solar.layout?.defaultDisabled ?? [] : []))}
+        onClear={clearSelection}
+      />
 
       <div id="attrib">
-        © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors
-        {' · '}Elevation: Lantmäteriet / Mapzen Terrain Tiles
-        {photoCredit && ' · Imagery © Esri, Maxar, Earthstar Geographics'}
-      </div>
-
-      <div id="hint" className={'glass' + (hint ? '' : ' gone')}>
-        <span><b>Drag</b> or <b>WASD</b> to move</span><span><b>Right-drag</b> or <b>Q/E · R/F</b> to rotate and tilt</span><span><b>Scroll</b> to zoom</span><span><b>Click</b> a car or train to follow it</span>
+        © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>
+        {' · '}Laserdata: Lantmäteriet · Soldata: SMHI STRÅNG
+        {photoCredit && ' · Flygfoto © Esri, Maxar'}
       </div>
 
       <Loader open={loaderOpen} steps={steps} error={error} />
-      <div id="tip" className="glass" ref={tipRef} />
     </>
   );
 }

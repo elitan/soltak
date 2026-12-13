@@ -9,6 +9,9 @@
 //    reflected from the ground, from SMHI's hourly values for several years, averaged per year.
 
 import { sunPosition } from './sun';
+import { MONTHLY_SPOT_ORE, spotPriceOre, type PriceZone } from './prices';
+
+const ZONE_LIST: readonly PriceZone[] = ['SE1', 'SE2', 'SE3', 'SE4'];
 
 export type SolarInput = {
   lat: number; lon: number;
@@ -31,6 +34,12 @@ export type Facet = {
   kwhM2: number; sunHours: number;
   /** Share of the direct light lost to shadows. */
   shade: number;
+  /** Monthly kWh/m² on this facet (Jan–Dec). */
+  monthlyKwhM2: number[];
+  /** Hourly-weighted spot price (öre/kWh) captured by this facet per Swedish price zone. */
+  captureOre: Record<PriceZone, number>;
+  /** Monthly hourly-weighted spot price (öre/kWh, Jan–Dec) per zone. */
+  monthlyCaptureOre: Record<PriceZone, number[]>;
   /** z = a + b·(i − i0) + c·(j0 − j) in metres, around cell (i0, j0) */
   plane: { a: number; b: number; c: number; i0: number; j0: number };
 };
@@ -170,7 +179,16 @@ function run(inp: SolarInput, progress: (f: number) => void): SolarOutput {
   // --- the year, hour by hour ---
   const kwh = new Float32Array(m), hours = new Float32Array(m), beamLit = new Float32Array(m), beamAll = new Float32Array(m);
   const ny_ = inp.years.length;
-  const cosF = new Float32Array(facets.length), skyF = facets.map(f => (1 + f.n[2]) / 2), gndF = facets.map(f => (1 - f.n[2]) / 2);
+  const nf = facets.length;
+  const facetMonthly = Array.from({ length: nf }, () => new Float64Array(12));
+  const facetMonthlySpot: Record<PriceZone, Float64Array[]> = {
+    SE1: Array.from({ length: nf }, () => new Float64Array(12)),
+    SE2: Array.from({ length: nf }, () => new Float64Array(12)),
+    SE3: Array.from({ length: nf }, () => new Float64Array(12)),
+    SE4: Array.from({ length: nf }, () => new Float64Array(12)),
+  };
+  const facetHour = new Float64Array(nf);
+  const cosF = new Float32Array(nf), skyF = facets.map(f => (1 + f.n[2]) / 2), gndF = facets.map(f => (1 - f.n[2]) / 2);
   const ideal = { n: [0, -Math.sin(40 * RAD), Math.cos(40 * RAD)] }; // south, 40°, in true north frame
   let idealSum = 0, placeSun = 0;
   const lit = new Uint8Array(m);
@@ -181,38 +199,57 @@ function run(inp: SolarInput, progress: (f: number) => void): SolarOutput {
     for (const y of inp.years) { if (y.dni[ho] >= 0) { dni += y.dni[ho]; dhi += y.dhi[ho]; sunMin += y.sun[ho]; } }
     if (dni <= 0 && dhi <= 0) continue;
     placeSun += sunMin / 60;
-    const { elevation: el, azimuth: az } = sunPosition(inp.lat, inp.lon, new Date(t0 + ho * 3600_000));
+    const dt = new Date(t0 + ho * 3600_000);
+    const month = dt.getUTCMonth();
+    const localHour = (dt.getUTCHours() + (month >= 3 && month <= 9 ? 2 : 1)) % 24;
+    const { elevation: el, azimuth: az } = sunPosition(inp.lat, inp.lon, dt);
+    facetHour.fill(0);
     if (el <= 0) {
-      for (let u = 0; u < m; u++) kwh[u] += dhi * svf[u] * skyF[cellFacet[used[u]]];
-      continue;
-    }
-    const ga = (az + inp.northAz) * RAD, ce = Math.cos(el * RAD), se = Math.sin(el * RAD), te = se / ce;
-    const sx = Math.sin(ga) * ce, sy = Math.cos(ga) * ce, ghi = dni * se + dhi;
-    facets.forEach((f, i) => (cosF[i] = f.n[0] * sx + f.n[1] * sy + f.n[2] * se));
-    const ta = az * RAD, idealCos = Math.max(0, ideal.n[1] * Math.cos(ta) * ce + ideal.n[2] * se);
-    idealSum += dni * idealCos + dhi * (1 + ideal.n[2]) / 2 + ghi * ALBEDO * (1 - ideal.n[2]) / 2;
-    const far = el < inp.horizon[Math.round(az) % 360];
-    const dx = Math.sin(ga), dy = -Math.cos(ga);
-    for (let u = 0; u < m; u++) {
-      const c = used[u], f = cellFacet[c], cos = cosF[f];
-      let beam = 0;
-      lit[u] = 0;
-      if (cos > 0 && dni > 0) {
-        beamAll[u] += dni * cos;
-        if (!far) {
-          const k = cells[c], x0 = (k % W) + 0.5, y0 = Math.floor(k / W) + 0.5;
-          let blocked = false;
-          for (let t = 1; t < MARCH; t += 0.7) {
-            const zr = z0[u] + t * te;
-            if (zr > zmax) break;
-            const x = Math.floor(x0 + dx * t), y = Math.floor(y0 + dy * t);
-            if (x < 0 || y < 0 || x >= W || y >= H) break;
-            if (dsm[y * W + x] > zr) { blocked = true; break; }
-          }
-          if (!blocked) { beam = dni * cos; lit[u] = 1; beamLit[u] += beam; hours[u] += sunMin / 60; }
-        }
+      for (let u = 0; u < m; u++) {
+        const f = cellFacet[used[u]];
+        const v = dhi * svf[u] * skyF[f];
+        kwh[u] += v;
+        facetHour[f] += v;
       }
-      kwh[u] += beam + dhi * svf[u] * skyF[f] + ghi * ALBEDO * gndF[f];
+    } else {
+      const ga = (az + inp.northAz) * RAD, ce = Math.cos(el * RAD), se = Math.sin(el * RAD), te = se / ce;
+      const sx = Math.sin(ga) * ce, sy = Math.cos(ga) * ce, ghi = dni * se + dhi;
+      facets.forEach((f, i) => (cosF[i] = f.n[0] * sx + f.n[1] * sy + f.n[2] * se));
+      const ta = az * RAD, idealCos = Math.max(0, ideal.n[1] * Math.cos(ta) * ce + ideal.n[2] * se);
+      idealSum += dni * idealCos + dhi * (1 + ideal.n[2]) / 2 + ghi * ALBEDO * (1 - ideal.n[2]) / 2;
+      const far = el < inp.horizon[Math.round(az) % 360];
+      const dx = Math.sin(ga), dy = -Math.cos(ga);
+      for (let u = 0; u < m; u++) {
+        const c = used[u], f = cellFacet[c], cos = cosF[f];
+        let beam = 0;
+        lit[u] = 0;
+        if (cos > 0 && dni > 0) {
+          beamAll[u] += dni * cos;
+          if (!far) {
+            const k = cells[c], x0 = (k % W) + 0.5, y0 = Math.floor(k / W) + 0.5;
+            let blocked = false;
+            for (let t = 1; t < MARCH; t += 0.7) {
+              const zr = z0[u] + t * te;
+              if (zr > zmax) break;
+              const x = Math.floor(x0 + dx * t), y = Math.floor(y0 + dy * t);
+              if (x < 0 || y < 0 || x >= W || y >= H) break;
+              if (dsm[y * W + x] > zr) { blocked = true; break; }
+            }
+            if (!blocked) { beam = dni * cos; lit[u] = 1; beamLit[u] += beam; hours[u] += sunMin / 60; }
+          }
+        }
+        const v = beam + dhi * svf[u] * skyF[f] + ghi * ALBEDO * gndF[f];
+        kwh[u] += v;
+        facetHour[f] += v;
+      }
+    }
+    for (let i = 0; i < nf; i++) {
+      const fh = facetHour[i];
+      if (fh <= 0) continue;
+      facetMonthly[i][month] += fh;
+      for (const z of ZONE_LIST) {
+        facetMonthlySpot[z][i][month] += fh * spotPriceOre(z, month, localHour);
+      }
     }
   }
 
@@ -224,9 +261,24 @@ function run(inp: SolarInput, progress: (f: number) => void): SolarOutput {
     facets: facets.map((f, i) => {
       let s = 0, h = 0, cnt = 0, lb = 0, ab = 0;
       for (let u = 0; u < m; u++) if (cellFacet[used[u]] === i) { s += kwh[u] * per; h += hours[u] / ny_; cnt++; lb += beamLit[u]; ab += beamAll[u]; }
+      const monthlyKwhM2 = Array.from(facetMonthly[i], v => (cnt ? (v * per) / cnt : 0));
+      const totalRaw = facetMonthly[i].reduce((a, b) => a + b, 0);
+      const captureOre = {} as Record<PriceZone, number>;
+      const monthlyCaptureOre = {} as Record<PriceZone, number[]>;
+      for (const z of ZONE_LIST) {
+        let weighted = 0;
+        monthlyCaptureOre[z] = Array.from({ length: 12 }, (_, mo) => {
+          const raw = facetMonthly[i][mo];
+          const sp = facetMonthlySpot[z][i][mo];
+          weighted += sp;
+          return raw > 0 ? sp / raw : MONTHLY_SPOT_ORE[z][mo];
+        });
+        captureOre[z] = totalRaw > 0 ? weighted / totalRaw : MONTHLY_SPOT_ORE[z][5];
+      }
       return {
         cells: cnt, area: cnt / Math.cos(f.tilt * RAD), tilt: f.tilt, azimuth: f.azimuth,
-        kwhM2: cnt ? s / cnt : 0, sunHours: cnt ? h / cnt : 0, shade: ab ? 1 - lb / ab : 0, plane: f.plane,
+        kwhM2: cnt ? s / cnt : 0, sunHours: cnt ? h / cnt : 0, shade: ab ? 1 - lb / ab : 0,
+        monthlyKwhM2, captureOre, monthlyCaptureOre, plane: f.plane,
       };
     }),
     ideal: idealSum * per, placeSunHours: placeSun / ny_,
