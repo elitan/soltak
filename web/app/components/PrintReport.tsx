@@ -66,7 +66,7 @@ export function PrintReport({ name, place, shot, link, r, layout, est, settings 
           <h2>Ekonomi</h2>
           <table className="pr-econ">
             <tbody>
-              <tr><td>Pris för anläggningen{settings.battery && ' med 10 kWh batteri'}</td><td>{n0(econ.grossCostSek)} kr</td></tr>
+              <tr><td>Pris för anläggningen{settings.batteryKwh > 0 && ` med ${settings.batteryKwh} kWh batteri`}</td><td>{n0(econ.grossCostSek)} kr</td></tr>
               <tr><td>Skatteavdrag, grön teknik</td><td>−{n0(econ.gronTeknikSek)} kr</td></tr>
               <tr className="sum"><td>Du betalar</td><td>{n0(econ.netCostSek)} kr</td></tr>
               <tr><td>El du använder själv ({Math.round(econ.selfConsumption * 100)} %, {n0(econ.selfKwh)} kWh)</td><td>{n0(econ.selfSavingsSek)} kr/år</td></tr>

@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { HEAT_STOPS, heat, type SolarResult } from '../lib/map/solar';
 import { clock, instantAt, sunPosition } from '../lib/map/sun';
 import type { PanelLayout, RoofSideLayout } from '../lib/map/engine';
-import { MONTHS_SV, PANEL_TIERS, ZONES } from '../lib/map/prices';
+import { BATTERY_SIZES, MONTHS_SV, PANEL_TIERS, ZONES, batteryCostSek } from '../lib/map/prices';
 import { PRESETS, verdict, type Estimate, type PresetId, type Settings } from '../lib/map/estimate';
 import { Segmented } from './Segmented';
 import { SunMark } from './Landing';
@@ -240,8 +240,10 @@ function Result(p: Props & { r: SolarResult; layout: PanelLayout | null }) {
         </div>
       )}
 
-      <div className={'hero lvl-' + v.level}>
-        <span className="verdict"><i />{v.title}</span>
+      <div className={'hero lvl-' + v.level}><span className="verdict"><i />{v.title}</span></div>
+
+      {/* stays in view while the rest scrolls: the numbers every choice below changes */}
+      <div className="hero-sticky">
         {activePanels > 0 ? (
           <p className="answer">
             Taket kan ge <b><Tween value={kwhRound} /> kWh</b> per år, värt cirka <b><Tween value={valueRound} /> kr</b>.
@@ -254,10 +256,6 @@ function Result(p: Props & { r: SolarResult; layout: PanelLayout | null }) {
           <div><b className={econ.profit25ySek > 0 ? 'pos' : ''}>{activePanels ? signed(Math.round(econ.profit25ySek / 1000) * 1000) + ' kr' : '—'}</b><span>vinst på 25 år</span></div>
           <div><b>{activePanels} paneler</b><span title="Kilowatt-topp: anläggningens högsta effekt i full sol">{n1(econ.kwp)} kWp effekt</span></div>
         </div>
-        <p className="verdict-text">
-          {v.text}
-          {activePanels > 0 && share > 0 && ` Produktionen motsvarar ${Math.round(share * 100)} % av husets elanvändning.`}
-        </p>
         <div className={'delta' + (delta ? ' show' : '')} role="status">
           {delta && (
             <>
@@ -268,6 +266,11 @@ function Result(p: Props & { r: SolarResult; layout: PanelLayout | null }) {
           )}
         </div>
       </div>
+
+      <p className="verdict-text">
+        {v.text}
+        {activePanels > 0 && share > 0 && ` Produktionen motsvarar ${Math.round(share * 100)} % av husets elanvändning.`}
+      </p>
 
       <Section
         title="Ditt tak"
@@ -350,10 +353,14 @@ function Result(p: Props & { r: SolarResult; layout: PanelLayout | null }) {
             ))}
           </div>
         </div>
-        <label className="toggle-row">
-          <div><b>Hemmabatteri, 10 kWh</b><span>Du använder mer av din egen el på kvällen</span></div>
-          <input type="checkbox" checked={settings.battery} onChange={e => onSettings({ battery: e.target.checked })} />
-        </label>
+        <div className="field">
+          <div className="field-row">
+            <label>Hemmabatteri</label>
+            <b>{settings.batteryKwh > 0 ? `ca ${n0(batteryCostSek(settings.batteryKwh))} kr` : 'Inget'}</b>
+          </div>
+          <Segmented options={BATTERY_SIZES.map(k => ({ v: k as number, label: k ? `${k} kWh` : 'Inget' }))} value={settings.batteryKwh} onChange={batteryKwh => onSettings({ batteryKwh })} />
+          <span className="field-note">Med batteri använder du mer av din egen el på kvällen. Varje extra kWh gör mindre nytta än den förra.</span>
+        </div>
         <div className="field">
           <label title="Sverige har fyra elområden med olika pris. Valt efter adressen.">Elområde</label>
           <Segmented options={ZONES.map(z => ({ v: z.v, label: z.label }))} value={settings.zone} onChange={zone => onSettings({ zone })} />

@@ -105,7 +105,7 @@ export default function Hometown({ reportId }: { reportId?: string }) {
       const cfg = from?.config ?? null;
       const tierId = cfg?.tierId ?? settingsRef.current.tierId;
       const layout = eng.showSolar(result, b.p, tierId === 'allblack');
-      if (cfg) setSettings({ zone: cfg.zone, tierId: cfg.tierId, consumptionKwh: cfg.consumptionKwh, battery: cfg.battery });
+      if (cfg) setSettings({ zone: cfg.zone, tierId: cfg.tierId, consumptionKwh: cfg.consumptionKwh, batteryKwh: cfg.batteryKwh });
       commitPanels(new Set(cfg ? cfg.disabled : layout?.defaultDisabled ?? []), false);
       setSolar({ state: 'done', name, result, layout });
       setAutoPicked(!!from && !cfg);

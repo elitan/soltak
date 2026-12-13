@@ -5,7 +5,7 @@ import type { PanelLayout } from './engine';
 import { PANEL, PANEL_AREA } from './panels';
 import { PANEL_TIERS, computeEconomics, meanSpotOre, type EconomicsResult, type PanelTierId, type PriceZone } from './prices';
 
-export type Settings = { zone: PriceZone; tierId: PanelTierId; consumptionKwh: number; battery: boolean };
+export type Settings = { zone: PriceZone; tierId: PanelTierId; consumptionKwh: number; /** Home battery, kWh (0: none). */ batteryKwh: number };
 
 export type Estimate = {
   activePanels: number;
@@ -47,7 +47,7 @@ export function estimate(layout: PanelLayout | null, disabled: ReadonlySet<numbe
   const econ = computeEconomics({
     zone: s.zone, tier, panels: activePanels, annualKwh, monthlyKwh, captureSpotOre,
     monthlyCaptureOre: monthlyKwh.map((mk, m) => (mk > 0 ? monthlySpot[m] / mk : captureSpotOre)),
-    consumptionKwh: s.consumptionKwh, battery: s.battery,
+    consumptionKwh: s.consumptionKwh, batteryKwh: s.batteryKwh,
   });
   const paybackRange: Estimate['paybackRange'] = econ.annualValueSek > 0
     ? [econ.netCostSek / (econ.annualValueSek * (1 + VALUE_SPREAD)), econ.netCostSek / (econ.annualValueSek * (1 - VALUE_SPREAD))]

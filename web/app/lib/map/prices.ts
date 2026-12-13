@@ -105,8 +105,8 @@ export type EconomicsInput = {
   monthlyCaptureOre: number[];
   /** Household annual electricity consumption (kWh/yr). */
   consumptionKwh: number;
-  /** Include a 10 kWh home battery. */
-  battery: boolean;
+  /** Home battery size in kWh (0: none). */
+  batteryKwh: number;
 };
 
 export type EconomicsResult = {
@@ -147,7 +147,15 @@ const ENERGY_TAX_KR = 0.54;        // energiskatt inkl. moms
 const GRID_BENEFIT_KR = 0.07;      // nätnytta ersättning vid försäljning
 const GRON_TEKNIK_SOLAR = 0.15;    // 15% skattereduktion för solceller (fr.o.m. juli 2025)
 const GRON_TEKNIK_BATTERY = 0.50;  // 50% skattereduktion för batteri
-const BATTERY_GROSS_SEK = 100000;  // 10 kWh hemmabatteri inkl. installation (prisguider 2026: 70 000–170 000 kr)
+// hemmabatteri inkl. installation: 10 kWh ≈ 100 000 kr (prisguider 2026: 70 000–170 000 kr); större blir billigare per kWh
+const BATTERY_BASE_SEK = 40000;
+const BATTERY_SEK_PER_KWH = 6000;
+
+/** Home battery sizes to choose from (kWh; 0: none). */
+export const BATTERY_SIZES = [0, 5, 10, 15, 20] as const;
+
+/** Installed price of a home battery before the tax deduction (SEK). An estimate, not from real quotes. */
+export const batteryCostSek = (kwh: number) => (kwh > 0 ? BATTERY_BASE_SEK + kwh * BATTERY_SEK_PER_KWH : 0);
 
 /** Compute Swedish homeowner & installer economics from hourly-weighted solar production. */
 export function computeEconomics(inp: EconomicsInput): EconomicsResult {
@@ -169,7 +177,7 @@ export function computeEconomics(inp: EconomicsInput): EconomicsResult {
 
   // Fixed installation base + per-kWp turnkey cost (smaller systems cost more per kWp)
   const solarGross = SOLAR_BASE_SEK + kwp * inp.tier.sekPerKwp;
-  const batteryGross = inp.battery ? BATTERY_GROSS_SEK : 0;
+  const batteryGross = batteryCostSek(inp.batteryKwh);
   const grossCostSek = solarGross + batteryGross;
   // Grön Teknik applies to 97% of turnkey invoice (Schablonregel Skatteverket)
   const gronTeknikSek = Math.min(
@@ -182,9 +190,10 @@ export function computeEconomics(inp: EconomicsInput): EconomicsResult {
   const ratio = inp.annualKwh / Math.max(2000, inp.consumptionKwh);
   // Base curve: ~50% at ratio=0.4, ~33% at ratio=0.8, ~24% at ratio=1.2
   let selfConsumption = Math.min(0.75, Math.max(0.14, 0.62 / (1 + 0.95 * ratio)));
-  if (inp.battery) {
-    // 10 kWh battery typically lifts self-consumption by +22–28 percentage points, capped at 85%
-    selfConsumption = Math.min(0.85, selfConsumption + 0.25);
+  if (inp.batteryKwh > 0) {
+    // a 10 kWh battery typically lifts self-consumption by about 25 percentage points; each extra kWh
+    // adds less (5 kWh ≈ +16, 15 ≈ +30, 20 ≈ +33), capped at 85 %
+    selfConsumption = Math.min(0.85, selfConsumption + 0.38 * (1 - Math.exp(-inp.batteryKwh / 9.4)));
   }
 
   // Monthly breakdown (winter months have higher self-consumption, summer months lower)
@@ -207,7 +216,7 @@ export function computeEconomics(inp: EconomicsInput): EconomicsResult {
     const eKwh = Math.max(0, kwh - sKwh);
     const spotKr = (inp.monthlyCaptureOre[m] ?? captureSpotOre) / 100;
     // Battery also shifts ~35% of stored energy into peak evening hours (+20% spot value)
-    const selfPriceKr = spotKr * (inp.battery ? 1.12 : 1.0) * VAT + GRID_TRANSFER_KR + ENERGY_TAX_KR;
+    const selfPriceKr = spotKr * (1 + 0.12 * Math.min(1, inp.batteryKwh / 10)) * VAT + GRID_TRANSFER_KR + ENERGY_TAX_KR;
     const exportPriceKr = spotKr + GRID_BENEFIT_KR;
     const sVal = sKwh * selfPriceKr;
     const eVal = eKwh * exportPriceKr;

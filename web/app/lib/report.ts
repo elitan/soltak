@@ -1,7 +1,7 @@
 // What is remembered: a saved analysis behind a link (/rapport/<id>, stored on the server), the place in
 // the URL hash, and the visitor's own settings in the browser.
 
-import { PANEL_TIERS, ZONES, type PanelTierId, type PriceZone } from './map/prices';
+import { BATTERY_SIZES, PANEL_TIERS, ZONES, type PanelTierId, type PriceZone } from './map/prices';
 import type { Settings } from './map/estimate';
 
 /** A searched place. Without coordinates it is looked up by its text. */
@@ -34,10 +34,12 @@ export function parseConfig(v: unknown): ReportConfig | null {
   return { v: 1, building: c.building, disabled: c.disabled, summary: s, ...settings };
 }
 
-function parseSettings(c: Partial<Settings> | null): Settings | null {
+/** Settings as stored. Older ones have `battery: true` for the 10 kWh battery that was the only choice then. */
+function parseSettings(c: (Partial<Settings> & { battery?: boolean }) | null): Settings | null {
   if (!c || !ZONES.some(z => z.v === c.zone) || !PANEL_TIERS.some(t => t.id === c.tierId)) return null;
-  if (!isNum(c.consumptionKwh) || typeof c.battery !== 'boolean') return null;
-  return { zone: c.zone as PriceZone, tierId: c.tierId as PanelTierId, consumptionKwh: c.consumptionKwh, battery: c.battery };
+  const batteryKwh = c.batteryKwh ?? (c.battery === true ? 10 : 0);
+  if (!isNum(c.consumptionKwh) || !BATTERY_SIZES.some(k => k === batteryKwh)) return null;
+  return { zone: c.zone as PriceZone, tierId: c.tierId as PanelTierId, consumptionKwh: c.consumptionKwh, batteryKwh };
 }
 
 // ---------- the place in the URL hash: "#Storgatan 1, Lund@55.7047,13.1910" ----------
@@ -69,9 +71,9 @@ function write(key: string, v: unknown) {
 /** The household settings chosen last time (the price zone follows the address instead). */
 export function loadPrefs(): Omit<Settings, 'zone'> {
   const p = read<Partial<Settings>>(PREFS), ok = parseSettings({ zone: 'SE3', ...p });
-  return ok ? { tierId: ok.tierId, consumptionKwh: ok.consumptionKwh, battery: ok.battery } : { tierId: 'standard', consumptionKwh: 15000, battery: false };
+  return ok ? { tierId: ok.tierId, consumptionKwh: ok.consumptionKwh, batteryKwh: ok.batteryKwh } : { tierId: 'standard', consumptionKwh: 15000, batteryKwh: 0 };
 }
-export function savePrefs(s: Settings) { write(PREFS, { tierId: s.tierId, consumptionKwh: s.consumptionKwh, battery: s.battery }); }
+export function savePrefs(s: Settings) { write(PREFS, { tierId: s.tierId, consumptionKwh: s.consumptionKwh, batteryKwh: s.batteryKwh }); }
 
 export function loadLastPlace(): Place | null {
   const p = read<Place>(LAST);
