@@ -4,6 +4,8 @@
 
 ### Lönar sig solceller på ditt tak? Solar analysis for any roof in Sweden, in 3D.
 
+**[soltak.apps.j4.se](https://soltak.apps.j4.se)**
+
 Search an address. Soltak measures the roof from laser data, follows the sun hour by hour with the
 shadows of every tree and neighbouring house, lays out the panels and shows what they earn.
 
