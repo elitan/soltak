@@ -1,12 +1,12 @@
-// Any other error while a page renders. "Try again" re-renders.
+// Any other error while a page renders. "Försök igen" re-renders.
 import type { ErrorProps } from "northstack";
 
 export default function ErrorPage({ error, retry }: ErrorProps) {
   return (
     <div className="state">
-      <h2>Something went wrong</h2>
-      <p className="error">{error.message}</p>
-      <button onClick={retry}>Try again</button>
+      <h2>Något gick fel</h2>
+      <p className="muted">{error.message}</p>
+      <button className="btn" onClick={retry}>Försök igen</button>
     </div>
   );
 }

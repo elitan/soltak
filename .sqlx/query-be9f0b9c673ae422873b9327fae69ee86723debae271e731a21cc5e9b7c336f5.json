@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, address, lat, lon, config, created_at FROM reports WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reports",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "address",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "reports",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "name": "lat",
+        "ordinal": 2,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "reports",
+            "name": "lat"
+          }
+        }
+      },
+      {
+        "name": "lon",
+        "ordinal": 3,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "reports",
+            "name": "lon"
+          }
+        }
+      },
+      {
+        "name": "config",
+        "ordinal": 4,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "reports",
+            "name": "config"
+          }
+        }
+      },
+      {
+        "name": "created_at",
+        "ordinal": 5,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "reports",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "be9f0b9c673ae422873b9327fae69ee86723debae271e731a21cc5e9b7c336f5"
+}

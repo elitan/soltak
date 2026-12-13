@@ -5,3 +5,7 @@
 'info' = "serde_json::Value"
 'created_at' = "chrono::DateTime<chrono::Utc>"
 'used_at' = "chrono::DateTime<chrono::Utc>"
+
+[macros.table-overrides.'reports']
+'config' = "serde_json::Value"
+'created_at' = "chrono::DateTime<chrono::Utc>"

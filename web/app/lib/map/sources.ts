@@ -14,11 +14,7 @@ export type Imagery = { cv: HTMLCanvasElement; px: (lat: number, lon: number) =>
  * Whether the Lantmäteriet backend is available. Add `?nolm` to the URL to see the app exactly as it would run
  * without a backend (e.g. on GitHub Pages): global 30 m terrain, estimated trees and roofs.
  */
-let lmEnabled = typeof location === 'undefined' || !new URLSearchParams(location.search).has('nolm');
-/** Turn the Lantmäteriet data on/off (the UI's "Data" switch), to compare against what open data alone gives. */
-export function setLantmaterietEnabled(on: boolean) { lmEnabled = on; }
-export function lantmaterietEnabled() { return lmEnabled; }
-
+const lmEnabled = typeof location === 'undefined' || !new URLSearchParams(location.search).has('nolm');
 async function lmStatus(): Promise<{ lantmateriet: boolean } | null> {
   if (!lmEnabled) return { lantmateriet: false };
   return call('lm.status', null).catch(() => null);
@@ -27,10 +23,39 @@ async function lmStatus(): Promise<{ lantmateriet: boolean } | null> {
 export async function geocode(q: string): Promise<[number, number, string]> {
   const m = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
   if (m) return [+m[1], +m[2], `${(+m[1]).toFixed(4)}, ${(+m[2]).toFixed(4)}`];
-  const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q=' + encodeURIComponent(q));
-  const j = await r.json();
-  if (!j.length) throw new Error(`Couldn't find “${q}”. Try adding a region or country.`);
+  const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=se&q=' + encodeURIComponent(q));
+  const j = r.ok ? await r.json() : [];
+  if (!j.length) throw new Error(`Hittade inte ”${q}”. Prova med gatuadress och ort, till exempel ”Storgatan 1, Lund”.`);
   return [+j[0].lat, +j[0].lon, j[0].display_name];
+}
+
+/** A place suggested while typing. */
+export type Suggestion = { label: string; detail: string; lat: number; lon: number; house: boolean };
+
+type PhotonProps = { name?: string; street?: string; housenumber?: string; postcode?: string; city?: string; district?: string; county?: string; countrycode?: string; type?: string };
+
+/** Swedish addresses and places matching what has been typed so far (Photon, made for search-as-you-type). */
+export async function suggest(q: string, signal?: AbortSignal): Promise<Suggestion[]> {
+  const url = 'https://photon.komoot.io/api/?limit=8&bbox=10.5,55.2,24.3,69.1&layer=house&layer=street&layer=locality&layer=district&layer=city&q=' + encodeURIComponent(q);
+  const r = await fetch(url, { signal });
+  if (!r.ok) return [];
+  const j = (await r.json()) as { features: { properties: PhotonProps; geometry: { coordinates: [number, number] } }[] };
+  const out: Suggestion[] = [], seen = new Set<string>();
+  for (const f of j.features) {
+    const p = f.properties;
+    if (p.countrycode !== 'SE') continue;
+    const town = p.city ?? p.district ?? p.county ?? '';
+    const house = p.type === 'house' && !!p.street && !!p.housenumber;
+    const first = house ? `${p.street} ${p.housenumber}` : p.name ?? p.street ?? '';
+    if (!first) continue;
+    const label = town && town !== first ? `${first}, ${town}` : first;
+    if (seen.has(label)) continue;
+    seen.add(label);
+    const kind = house ? '' : p.type === 'street' ? 'Gata' : 'Ort';
+    out.push({ label, detail: [kind, p.postcode].filter(Boolean).join(' · '), lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0], house });
+  }
+  // exact addresses first: they are what the analysis needs
+  return out.sort((a, b) => Number(b.house) - Number(a.house)).slice(0, 6);
 }
 
 // ---------- OSM ----------

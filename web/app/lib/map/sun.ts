@@ -1,14 +1,5 @@
-// Where the sun is for a place, a season and a clock time, and what "now" is there.
+// Where the sun is for a place, a month and a clock time.
 // Accurate to a fraction of a degree, which is plenty for lighting.
-
-export type Season = 'spring' | 'summer' | 'autumn' | 'winter';
-export const SEASONS: Season[] = ['spring', 'summer', 'autumn', 'winter'];
-
-/** A typical day for each season (northern hemisphere; flipped south of the equator). */
-const SEASON_DAY: Record<Season, [month: number, day: number]> = {
-  spring: [4, 25], summer: [7, 1], autumn: [10, 12], winter: [1, 20],
-};
-const SOUTH_FLIP: Record<Season, Season> = { spring: 'autumn', summer: 'winter', autumn: 'spring', winter: 'summer' };
 
 /**
  * Hours ahead of UTC for local clock time on a date (month 1–12): the time zone from the longitude, plus summer
@@ -20,20 +11,10 @@ export function utcOffset(lat: number, lon: number, month: number) {
   return Math.round(lon / 15) + (Math.abs(lat) > 30 && summer ? 1 : 0);
 }
 
-/** The UTC instant for a season's typical day at `hour` (local clock time, 0–24) at a place. */
-export function instant(lat: number, lon: number, season: Season, hour: number) {
-  const [m, d] = SEASON_DAY[lat < 0 ? SOUTH_FLIP[season] : season];
+/** The UTC instant on the 15th of `month` (1–12) at `hour` (local clock time, 0–24) at a place. */
+export function instantAt(lat: number, lon: number, month: number, hour: number) {
   const year = new Date().getUTCFullYear();
-  return new Date(Date.UTC(year, m - 1, d) + (hour - utcOffset(lat, lon, m)) * 3600_000);
-}
-
-/** The current season and local clock hour at a place. */
-export function now(lat: number, lon: number): { season: Season; hour: number } {
-  const t = new Date(), m = t.getUTCMonth() + 1;
-  let season: Season = m >= 3 && m <= 5 ? 'spring' : m >= 6 && m <= 8 ? 'summer' : m >= 9 && m <= 11 ? 'autumn' : 'winter';
-  if (lat < 0) season = SOUTH_FLIP[season];
-  const hour = (t.getUTCHours() + t.getUTCMinutes() / 60 + utcOffset(lat, lon, m) + 48) % 24;
-  return { season, hour };
+  return new Date(Date.UTC(year, month - 1, 15) + (hour - utcOffset(lat, lon, month)) * 3600_000);
 }
 
 /** Sun elevation above the horizon and azimuth clockwise from north, both in degrees. */

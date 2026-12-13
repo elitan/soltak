@@ -1,382 +1,437 @@
-import { useMemo, useState } from 'react';
+// The answer for one roof: the verdict first, then the roof, the shadows, the year and the money.
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { HEAT_STOPS, heat, type SolarResult } from '../lib/map/solar';
-import { PANEL, PANEL_AREA } from '../lib/map/panels';
-import { clock } from '../lib/map/sun';
+import { clock, instantAt, sunPosition } from '../lib/map/sun';
 import type { PanelLayout, RoofSideLayout } from '../lib/map/engine';
-import {
-  MONTHS_SV,
-  PANEL_TIERS,
-  ZONES,
-  computeEconomics,
-  meanSpotOre,
-  type PanelTierId,
-  type PriceZone,
-} from '../lib/map/prices';
+import { MONTHS_SV, PANEL_TIERS, ZONES } from '../lib/map/prices';
+import { PRESETS, verdict, type Estimate, type PresetId, type Settings } from '../lib/map/estimate';
 import { Segmented } from './Segmented';
+import { SunMark } from './Landing';
 
+export type LaserState = 'loading' | 'ready' | 'missing';
 export type SolarState =
-  | { state: 'pick'; ready: boolean }
+  | { state: 'pick' }
   | { state: 'busy'; name: string; step: string; f?: number }
   | { state: 'done'; name: string; result: SolarResult; layout: PanelLayout | null }
   | { state: 'error'; name: string; error: string };
-
-type Tab = 'overview' | 'economy' | 'sides';
+export type RoofView = 'panels' | 'heat';
+export type SunTime = { month: number; hour: number };
+export type Sheet = 'peek' | 'half' | 'full';
+export type ShareState = { state: 'idle' | 'busy' | 'error' } | { state: 'done'; link: string; copied: boolean };
 
 const n0 = (v: number) => Math.round(v).toLocaleString('sv-SE');
 const n1 = (v: number) => v.toLocaleString('sv-SE', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const signed = (v: number, fmt: (v: number) => string = n0) => (v > 0 ? '+' : v < 0 ? '−' : '±') + fmt(Math.abs(v));
 const rgb = (k: number) => `rgb(${heat(k).map(c => Math.round(c * 255)).join(',')})`;
 const DIRS = ['Norr', 'Nordost', 'Öst', 'Sydost', 'Syd', 'Sydväst', 'Väst', 'Nordväst'];
-const dir = (az: number) => DIRS[Math.round(az / 45) % 8];
+export const sideName = (sd: { tilt: number; azimuth: number }) => (sd.tilt < 6 ? 'Platt tak' : `${DIRS[Math.round(sd.azimuth / 45) % 8]}sidan`);
+const MONTHS_LONG = ['januari', 'februari', 'mars', 'april', 'maj', 'juni', 'juli', 'augusti', 'september', 'oktober', 'november', 'december'];
 
-const SunIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
-    <circle cx="12" cy="12" r="4" /><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4" />
-  </svg>
-);
+/** "8–11 år", or "ca 9 år" when the span rounds to one number. */
+export function paybackText(range: Estimate['paybackRange']) {
+  if (!range) return '—';
+  const lo = Math.round(range[0]), hi = Math.round(range[1]);
+  if (hi > 40) return 'över 40 år';
+  return lo === hi ? `ca ${lo} år` : `${lo}–${hi} år`;
+}
 
 type Props = {
   s: SolarState;
-  zone: PriceZone;
-  onZone: (z: PriceZone) => void;
-  tierId: PanelTierId;
-  onTier: (id: PanelTierId) => void;
-  consumptionKwh: number;
-  onConsumption: (v: number) => void;
-  battery: boolean;
-  onBattery: (on: boolean) => void;
-  sunHour: number;
-  onSunHour: (h: number) => void;
-  disabledPanels: Set<number>;
+  laser: LaserState;
+  est: Estimate;
+  settings: Settings;
+  onSettings: (patch: Partial<Settings>) => void;
   onToggleSide: (side: RoofSideLayout) => void;
-  onResetPanels: () => void;
+  activePreset: PresetId | null;
+  onPreset: (id: PresetId) => void;
+  view: RoofView;
+  onView: (v: RoofView) => void;
+  sun: SunTime;
+  onSun: (t: SunTime) => void;
+  hoverSide: number | null;
+  onHoverSide: (id: number | null) => void;
+  /** The house was chosen for the visitor (closest to the address) and not confirmed yet. */
+  autoPicked: boolean;
+  onConfirm: () => void;
+  canUndo: boolean;
+  onUndo: () => void;
+  share: ShareState;
+  onShare: () => void;
+  onCopyLink: () => void;
+  onPrint: () => void;
   onClear: () => void;
+  onNewSearch: () => void;
+  sheet: Sheet;
+  onSheet: (s: Sheet) => void;
 };
 
+const Icon = ({ d, size = 15 }: { d: ReactNode; size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>{d}</svg>
+);
+
 export function SolarPanel(props: Props) {
-  const { s, onClear } = props;
+  const { s, laser, onClear, sheet, onSheet } = props;
 
   if (s.state === 'pick') {
+    if (laser === 'missing') {
+      return (
+        <section id="solar" className="surface notice" aria-live="polite">
+          <h2>Här saknas laserdata</h2>
+          <p>Soltak mäter taket med Lantmäteriets laserdata och fungerar därför bara för adresser i Sverige. Kontrollera adressen eller prova en annan.</p>
+          <button type="button" className="btn" onClick={props.onNewSearch}>Sök en annan adress</button>
+        </section>
+      );
+    }
     return (
-      <section id="solar" className="glass pick" aria-live="polite">
-        <span className="sun"><SunIcon /></span>
+      <section id="solar" className="surface pick" aria-live="polite">
+        <span className="sun"><SunMark size={16} /></span>
         <div>
-          <b>{s.ready ? 'Klicka på ett tak' : 'Laddar laserdata…'}</b>
-          <span>{s.ready ? 'för att analysera sol, paneler & ekonomi' : 'Hämtar 1 m laserdata från Lantmäteriet'}</span>
+          <b>{laser === 'ready' ? 'Klicka på ditt tak' : 'Hämtar laserdata…'}</b>
+          <span>{laser === 'ready' ? 'så räknar vi sol, paneler och ekonomi' : 'Mäter tak och träd — tar några sekunder första gången'}</span>
         </div>
       </section>
     );
   }
 
   return (
-    <section id="solar" className="glass" aria-live="polite">
+    <section id="solar" className="surface panel" data-sheet={sheet} aria-live="polite">
+      <SheetHandle sheet={sheet} onSheet={onSheet} />
       <header>
-        <span className="eyebrow"><SunIcon /> Solanalys</span>
+        <div className="title">
+          <span className="eyebrow"><SunMark size={13} /> Solanalys</span>
+          <h2>{s.name}</h2>
+          {s.state === 'done' && props.est.activePanels > 0 && (
+            <span className="peek-line">
+              {n0(Math.round(props.est.annualKwh / 50) * 50)} kWh/år · {n0(Math.round(props.est.econ.annualValueSek / 100) * 100)} kr/år · {paybackText(props.est.paybackRange)}
+            </span>
+          )}
+        </div>
         <div className="head-actions">
           {s.state === 'done' && (
-            <button className="icon-sm" onClick={() => window.print()} aria-label="Skriv ut eller spara som PDF" title="Skriv ut / PDF">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <path d="M6 9V2h12v7" /><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" /><rect x="6" y="14" width="12" height="8" />
-              </svg>
-            </button>
+            <>
+              <button className="icon-sm" onClick={props.onUndo} disabled={!props.canUndo} aria-label="Ångra" title="Ångra senaste paneländringen (Ctrl+Z)">
+                <Icon d={<><path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" /></>} />
+              </button>
+              <button className="icon-sm" onClick={props.onPrint} aria-label="Spara som PDF" title="Rapport som PDF">
+                <Icon d={<><path d="M6 9V2h12v7" /><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" /><rect x="6" y="14" width="12" height="8" /></>} />
+              </button>
+              <button className="btn small" onClick={props.onShare} disabled={props.share.state === 'busy'}>
+                <Icon size={13} d={<><path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7" /><path d="M12 15V3" /><path d="m7 8 5-5 5 5" /></>} />
+                Dela
+              </button>
+            </>
           )}
-          <button className="close" onClick={onClear} aria-label="Välj annat tak" title="Välj annat tak (Esc)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden><path d="M6 6l12 12M18 6 6 18" /></svg>
+          <button className="icon-sm" onClick={onClear} aria-label="Välj annat tak" title="Välj annat tak (Esc)">
+            <Icon d={<path d="M6 6l12 12M18 6 6 18" />} />
           </button>
         </div>
       </header>
-      <h2>{s.name}</h2>
 
-      {s.state === 'busy' && (
-        <div className="busy">
-          <div className="skeleton" />
-          <div className="bar"><i style={{ width: `${Math.max(4, Math.round((s.f ?? 0) * 100))}%` }} /></div>
-          <span className="step">{s.step}…</span>
-        </div>
-      )}
+      <div className="scroll">
+        {props.share.state === 'done' && (
+          <div className="share-row">
+            <span>{props.share.copied ? 'Länken är kopierad' : 'Länk till den här analysen'}</span>
+            <div>
+              <input readOnly value={props.share.link} onFocus={e => e.target.select()} aria-label="Länk till analysen" />
+              <button type="button" className="btn ghost" onClick={props.onCopyLink}>Kopiera</button>
+            </div>
+          </div>
+        )}
+        {props.share.state === 'error' && <div className="share-row err"><span>Det gick inte att spara analysen. Försök igen.</span></div>}
 
-      {s.state === 'error' && (
-        <div className="error">
-          <p>{s.error}.</p>
-          <span>Klicka på ett annat tak i kartan.</span>
-        </div>
-      )}
+        {s.state === 'busy' && (
+          <div className="busy">
+            <div className="skeleton" />
+            <div className="skeleton short" />
+            <div className="bar"><i style={{ width: `${Math.max(4, Math.round((s.f ?? 0) * 100))}%` }} /></div>
+            <span className="step">{s.step}…</span>
+          </div>
+        )}
 
-      {s.state === 'done' && <Result {...props} r={s.result} layout={s.layout} />}
+        {s.state === 'error' && (
+          <div className="error">
+            <p>{s.error}.</p>
+            <span>Klicka på ett annat tak i kartan, eller sök en annan adress.</span>
+          </div>
+        )}
+
+        {s.state === 'done' && <Result key={s.result.lat + ',' + s.result.lon + s.name} {...props} r={s.result} layout={s.layout} />}
+      </div>
     </section>
   );
 }
 
-function Result({
-  r, layout, zone, onZone, tierId, onTier, consumptionKwh, onConsumption, battery, onBattery,
-  sunHour, onSunHour, disabledPanels, onToggleSide, onResetPanels,
-}: Props & { r: SolarResult; layout: PanelLayout | null }) {
-  const [tab, setTab] = useState<Tab>('overview');
-  const [hoverMonth, setHoverMonth] = useState<number | null>(null);
-  const tier = PANEL_TIERS.find(t => t.id === tierId) ?? PANEL_TIERS[0];
+/** Phones: the panel is a sheet from the bottom. Tap or drag the handle between three heights. */
+function SheetHandle({ sheet, onSheet }: { sheet: Sheet; onSheet: (s: Sheet) => void }) {
+  const start = useRef<number | null>(null);
+  const order: Sheet[] = ['peek', 'half', 'full'];
+  const step = (d: number) => onSheet(order[Math.max(0, Math.min(2, order.indexOf(sheet) + d))]);
+  return (
+    <button
+      type="button" className="sheet-handle" aria-label="Ändra panelens höjd"
+      onPointerDown={e => { start.current = e.clientY; e.currentTarget.setPointerCapture(e.pointerId); }}
+      onPointerUp={e => {
+        const dy = start.current === null ? 0 : e.clientY - start.current;
+        start.current = null;
+        if (dy < -24) step(1); else if (dy > 24) step(-1); else onSheet(sheet === 'full' ? 'half' : sheet === 'half' ? 'full' : 'half');
+      }}
+    ><i /></button>
+  );
+}
 
-  const calc = useMemo(() => {
-    const sides = layout?.sides ?? [];
-    const monthlyKwh = new Array<number>(12).fill(0);
-    const monthlySpotSum = new Array<number>(12).fill(0);
-    let activePanels = 0;
-    let annualKwh = 0;
-    let totalSpotSum = 0;
-
-    for (const sd of sides) {
-      const mSum = sd.monthlyKwhM2.reduce((a, b) => a + b, 0);
-      for (const p of sd.panels) {
-        if (disabledPanels.has(p.id)) continue;
-        activePanels++;
-        const pKwh = p.irradiance * PANEL_AREA * tier.efficiency * (1 - PANEL.losses);
-        annualKwh += pKwh;
-        const cap = sd.captureOre[zone] ?? meanSpotOre(zone);
-        totalSpotSum += pKwh * cap;
-        for (let m = 0; m < 12; m++) {
-          const share = mSum > 0 ? sd.monthlyKwhM2[m] / mSum : 1 / 12;
-          const mk = pKwh * share;
-          monthlyKwh[m] += mk;
-          monthlySpotSum[m] += mk * (sd.monthlyCaptureOre[zone]?.[m] ?? cap);
-        }
-      }
-    }
-
-    const captureSpotOre = annualKwh > 0 ? totalSpotSum / annualKwh : meanSpotOre(zone);
-    const monthlyCaptureOre = monthlyKwh.map((mk, m) => (mk > 0 ? monthlySpotSum[m] / mk : captureSpotOre));
-
-    const econ = computeEconomics({
-      zone, tier, panels: activePanels, annualKwh, monthlyKwh,
-      captureSpotOre, monthlyCaptureOre, consumptionKwh, battery,
+/** A number that glides to its new value, so a change is seen and not just replaced. */
+function Tween({ value, format = n0 }: { value: number; format?: (v: number) => string }) {
+  const [shown, setShown] = useState(value);
+  const from = useRef(value);
+  useEffect(() => {
+    const a = from.current, t0 = performance.now();
+    if (a === value || matchMedia('(prefers-reduced-motion: reduce)').matches) { from.current = value; setShown(value); return; }
+    let raf = requestAnimationFrame(function tick(now) {
+      const k = Math.min(1, (now - t0) / 420), v = a + (value - a) * (1 - Math.pow(1 - k, 3));
+      from.current = v; setShown(v);
+      if (k < 1) raf = requestAnimationFrame(tick);
     });
+    return () => cancelAnimationFrame(raf);
+  }, [value]);
+  return <>{format(shown)}</>;
+}
 
-    return { sides, activePanels, annualKwh, monthlyKwh, econ };
-  }, [layout, disabledPanels, tier, zone, consumptionKwh, battery]);
+const Section = ({ title, aside, children }: { title: string; aside?: ReactNode; children: ReactNode }) => (
+  <section className="block">
+    <div className="block-head"><h3>{title}</h3>{aside}</div>
+    {children}
+  </section>
+);
 
-  const { sides, activePanels, annualKwh, monthlyKwh, econ } = calc;
-  const best = sides[0];
-  const quality = best ? Math.min(1, best.kwhM2 / r.ideal) : 0;
+type Delta = { panels: number; kwh: number; years: number | null };
+
+function Result(p: Props & { r: SolarResult; layout: PanelLayout | null }) {
+  const { r, layout, est, settings, onSettings } = p;
+  const { econ, annualKwh, monthlyKwh, activePanels } = est;
+  const sides = layout?.sides ?? [];
+  const v = useMemo(() => verdict(layout, r.ideal), [layout, r.ideal]);
+  const [hoverMonth, setHoverMonth] = useState<number | null>(null);
+
+  // what the last panel change did, shown for a few seconds
+  const cur = { panels: activePanels, kwh: annualKwh, years: econ.paybackYears };
+  const [seen, setSeen] = useState(cur);
+  const [delta, setDelta] = useState<Delta | null>(null);
+  if (seen.panels !== cur.panels) {
+    setDelta({ panels: cur.panels - seen.panels, kwh: cur.kwh - seen.kwh, years: seen.years > 0 && cur.years > 0 ? cur.years - seen.years : null });
+    setSeen(cur);
+  } else if (seen.kwh !== cur.kwh || seen.years !== cur.years) setSeen(cur);
+  useEffect(() => {
+    if (!delta) return;
+    const t = setTimeout(() => setDelta(null), 5000);
+    return () => clearTimeout(t);
+  }, [delta]);
+
   const maxMonth = Math.max(1, ...monthlyKwh);
   const activeMonth = hoverMonth ?? monthlyKwh.indexOf(Math.max(...monthlyKwh));
+  const share = settings.consumptionKwh > 0 ? annualKwh / settings.consumptionKwh : 0;
+  const kwhRound = Math.round(annualKwh / 50) * 50, valueRound = Math.round(econ.annualValueSek / 100) * 100;
 
   return (
     <>
-      <div className="kpi-grid">
-        <div className="kpi">
-          <span className="kpi-label">Årsproduktion</span>
-          <div className="kpi-val">
-            {annualKwh > 0 ? <><b>{n0(Math.round(annualKwh / 50) * 50)}</b><small>kWh/år</small></> : <b className="muted-val">0</b>}
-          </div>
-          <span className="kpi-sub">{activePanels} paneler · {n1(econ.kwp)} kWp</span>
+      {p.autoPicked && (
+        <div className="confirm">
+          <span><b>Är det här ditt tak?</b> Vi valde huset närmast adressen. Klicka på rätt hus i kartan om det blev fel.</span>
+          <button type="button" className="btn ghost" onClick={p.onConfirm}>Ja, det stämmer</button>
         </div>
-        <div className="kpi accent">
-          <span className="kpi-label">Beräknat värde ({zone})</span>
-          <div className="kpi-val">
-            {econ.annualValueSek > 0 ? <><b>{n0(Math.round(econ.annualValueSek / 100) * 100)}</b><small>kr/år</small></> : <b className="muted-val">0 kr</b>}
-          </div>
-          <span className="kpi-sub">
-            {econ.paybackYears > 0 ? `Återbetalning ~${n1(econ.paybackYears)} år` : 'Välj minst en panel'}
-          </span>
+      )}
+
+      <div className={'hero lvl-' + v.level}>
+        <span className="verdict"><i />{v.title}</span>
+        {activePanels > 0 ? (
+          <p className="answer">
+            Taket kan ge <b><Tween value={kwhRound} /> kWh</b> per år, värt cirka <b><Tween value={valueRound} /> kr</b>.
+          </p>
+        ) : (
+          <p className="answer muted">Inga paneler valda. Välj en utläggning nedan eller klicka på taket.</p>
+        )}
+        <div className="stats">
+          <div><b>{paybackText(est.paybackRange)}</b><span>återbetalning</span></div>
+          <div><b className={econ.profit25ySek > 0 ? 'pos' : ''}>{activePanels ? signed(Math.round(econ.profit25ySek / 1000) * 1000) + ' kr' : '—'}</b><span>vinst på 25 år</span></div>
+          <div><b>{activePanels} paneler</b><span title="Kilowatt-topp: anläggningens högsta effekt i full sol">{n1(econ.kwp)} kWp effekt</span></div>
         </div>
-      </div>
-
-      <div className="solar-tabs">
-        <Segmented
-          options={[
-            { v: 'overview' as Tab, label: 'Översikt' },
-            { v: 'economy' as Tab, label: 'Ekonomi & Elpris' },
-            { v: 'sides' as Tab, label: `Taksidor (${sides.length})` },
-          ]}
-          value={tab}
-          onChange={setTab}
-        />
-      </div>
-
-      {tab === 'overview' && (
-        <div className="tab-body">
-          {annualKwh > 0 ? (
+        <p className="verdict-text">
+          {v.text}
+          {activePanels > 0 && share > 0 && ` Produktionen motsvarar ${Math.round(share * 100)} % av husets elanvändning.`}
+        </p>
+        <div className={'delta' + (delta ? ' show' : '')} role="status">
+          {delta && (
             <>
-              <div className="chart-head">
-                <span>Månadsproduktion</span>
-                <span className="chart-focus">
-                  <b>{MONTHS_SV[activeMonth]}:</b> {n0(monthlyKwh[activeMonth])} kWh · ~{n0(econ.monthlyValueSek[activeMonth])} kr
-                </span>
-              </div>
-              <div className="month-chart" role="img" aria-label="Månadsproduktion januari till december">
-                {monthlyKwh.map((kwh, m) => (
-                  <div
-                    key={m}
-                    className={'bar-col' + (activeMonth === m ? ' on' : '')}
-                    onMouseEnter={() => setHoverMonth(m)}
-                    onMouseLeave={() => setHoverMonth(null)}
-                  >
-                    <div className="bar-wrap">
-                      <div className="bar-fill" style={{ height: `${Math.max(4, (kwh / maxMonth) * 100)}%` }} />
-                    </div>
-                    <span>{MONTHS_SV[m].slice(0, 1)}</span>
-                  </div>
-                ))}
-              </div>
-
-              <div className="price-insight">
-                <div className="pi-row">
-                  <span>Fångat spotpris ({zone})</span>
-                  <b>{n0(econ.captureSpotOre)} öre/kWh</b>
-                </div>
-                <div className="pi-sub">
-                  {Math.round(econ.captureRatio * 100)}% av årsmedel ({n0(econ.zoneAvgSpotOre)} öre).{' '}
-                  {econ.captureRatio >= 0.90
-                    ? 'Bra spridning mot morgon- och kvällstimmar med högre elpris.'
-                    : 'Mycket produktion mitt på dagen då elpriset ofta är lägre.'}
-                </div>
-              </div>
+              <b>{signed(delta.panels)} {Math.abs(delta.panels) === 1 ? 'panel' : 'paneler'}</b>
+              <span>{signed(Math.round(delta.kwh / 10) * 10)} kWh/år</span>
+              {delta.years !== null && Math.abs(delta.years) >= 0.05 && <span>{signed(delta.years, n1)} år återbetalning</span>}
             </>
-          ) : (
-            <p className="lede">
-              Inga aktiva paneler valda — slå på en taksida eller klicka på panelplatser på taket.
-            </p>
           )}
+        </div>
+      </div>
 
-          <div className="facts">
-            <span><b>{n0(best?.sunHours ?? 0)}</b> soltimmar/år</span>
-            <span><b>{Math.round((best?.shade ?? 0) * 100)}%</b> skugga</span>
-            <span><b>{n0(econ.co2KgPerYear)}</b> kg CO₂/år</span>
+      <Section
+        title="Ditt tak"
+        aside={<Segmented options={[{ v: 'panels' as RoofView, label: 'Paneler' }, { v: 'heat' as RoofView, label: 'Solkarta' }]} value={p.view} onChange={p.onView} />}
+      >
+        {layout && layout.panels.length > 0 && (
+          <div className="presets" role="group" aria-label="Utläggning">
+            {PRESETS.map(pr => (
+              <button key={pr.id} type="button" className={'chip-btn' + (p.activePreset === pr.id ? ' on' : '')} title={pr.hint} onClick={() => p.onPreset(pr.id)}>{pr.label}</button>
+            ))}
           </div>
-
+        )}
+        <ul className="sides">
+          {sides.map(sd => {
+            const mine = est.perSide.get(sd.id), has = sd.panels.length > 0, on = (mine?.panels ?? 0) > 0;
+            return (
+              <li
+                key={sd.id} className={(p.hoverSide === sd.id ? 'hot ' : '') + (!on ? 'off' : '')}
+                onMouseEnter={() => p.onHoverSide(sd.id)} onMouseLeave={() => p.onHoverSide(null)}
+              >
+                <label>
+                  <input type="checkbox" checked={on} disabled={!has} onChange={() => p.onToggleSide(sd)} aria-label={`Paneler på ${sideName(sd)}`} />
+                  <i style={{ background: rgb(sd.kwhM2) }} />
+                  <span className="name">{sideName(sd)}<small>{sd.tilt >= 6 && `${Math.round(sd.tilt)}° lutning · `}{n0(sd.area)} m² · {Math.round(sd.shade * 100)} % skugga</small></span>
+                </label>
+                <span className="val">
+                  {has ? <><b>{n0(Math.round((mine?.kwh ?? 0) / 10) * 10)} kWh</b><small>{mine?.panels ?? 0} av {sd.panels.length} paneler</small></>
+                       : <small>För lite sol</small>}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+        {p.view === 'heat' ? (
           <div className="legend">
             <div className="ramp" style={{ background: `linear-gradient(90deg, ${HEAT_STOPS.map(rgb).join(',')})` }} />
-            <div className="ticks"><span>{HEAT_STOPS[0]}</span><span>kWh/m² per år (bästa sida {Math.round(quality * 100)}%)</span><span>{HEAT_STOPS[HEAT_STOPS.length - 1]}+</span></div>
+            <div className="ticks"><span>Lite sol</span><span>kWh per m² och år</span><span>{HEAT_STOPS[HEAT_STOPS.length - 1]}+</span></div>
           </div>
-
-          <div className="shadow-check">
-            <div className="field-row">
-              <label htmlFor="sun-hour">Skuggkoll på taket (sommardag)</label>
-              <b>kl {clock(sunHour)}</b>
-            </div>
-            <input
-              id="sun-hour"
-              type="range"
-              className="slider"
-              min={5}
-              max={21}
-              step={0.25}
-              value={sunHour}
-              onChange={e => onSunHour(Number(e.target.value))}
-            />
-          </div>
-
-          <p className="tip-line">
-            Tips: Klicka på enskilda paneler på 3D-taket för att lägga till eller ta bort.
-            {(layout?.blockedCount ?? 0) > 0 && ` Rödmarkerade rutor (${layout!.blockedCount} st) har skugga eller takhinder i laserdatan men går att klicka på manuellt.`}
+        ) : (
+          <p className="hint">
+            Klicka på en panel för att ta bort eller lägga till den — håll nere och dra för flera.
+            {(layout?.blockedCount ?? 0) > 0 && ` Röda rutor (${layout!.blockedCount} st) har skugga eller ett hinder som skorsten enligt laserdatan.`}
           </p>
-        </div>
+        )}
+      </Section>
+
+      <ShadowCheck r={r} sun={p.sun} onSun={p.onSun} />
+
+      {activePanels > 0 && (
+        <Section title="Över året" aside={<span className="aside-num"><b>{MONTHS_LONG[activeMonth]}</b> {n0(monthlyKwh[activeMonth])} kWh · {n0(econ.monthlyValueSek[activeMonth])} kr</span>}>
+          <div className="month-chart" role="img" aria-label="Produktion per månad, januari till december">
+            {monthlyKwh.map((kwh, m) => (
+              <div key={m} className={'bar-col' + (activeMonth === m ? ' on' : '')} onMouseEnter={() => setHoverMonth(m)} onMouseLeave={() => setHoverMonth(null)}>
+                <div className="bar-wrap"><div className="bar-fill" style={{ height: `${Math.max(3, (kwh / maxMonth) * 100)}%` }} /></div>
+                <span>{MONTHS_SV[m].slice(0, 1)}</span>
+              </div>
+            ))}
+          </div>
+          <p className="hint">
+            {econ.captureRatio >= 0.9
+              ? `Panelerna producerar även morgon och kväll när elen är dyrare: snittpriset för din solel blir ${n0(econ.captureSpotOre)} öre/kWh (årsmedel ${n0(econ.zoneAvgSpotOre)} öre).`
+              : `Mest produktion mitt på dagen när elen är billigast: snittpriset för din solel blir ${n0(econ.captureSpotOre)} öre/kWh, mot ${n0(econ.zoneAvgSpotOre)} öre i årsmedel.`}
+          </p>
+        </Section>
       )}
 
-      {tab === 'economy' && (
-        <div className="tab-body">
-          <div className="field">
-            <label>Elområde (historiska timpriser)</label>
-            <Segmented options={ZONES.map(z => ({ v: z.v, label: z.label }))} value={zone} onChange={onZone} />
+      <Section title="Ekonomi">
+        <div className="field">
+          <div className="field-row"><label htmlFor="cons">Husets elanvändning</label><b>{n0(settings.consumptionKwh)} kWh/år</b></div>
+          <input id="cons" type="range" className="slider" min={3000} max={35000} step={1000} value={settings.consumptionKwh} onChange={e => onSettings({ consumptionKwh: Number(e.target.value) })} />
+          <span className="field-note">Står på elräkningen. Villa med värmepump: ofta 12 000–18 000 kWh.</span>
+        </div>
+        <div className="field">
+          <label>Paneler</label>
+          <div className="tier-list">
+            {PANEL_TIERS.map(t => (
+              <button key={t.id} type="button" className={'tier-btn' + (t.id === settings.tierId ? ' on' : '')} onClick={() => onSettings({ tierId: t.id })}>
+                <b>{t.name}</b><span>{t.note}</span>
+              </button>
+            ))}
           </div>
+        </div>
+        <label className="toggle-row">
+          <div><b>Hemmabatteri, 10 kWh</b><span>Du använder mer av din egen el på kvällen</span></div>
+          <input type="checkbox" checked={settings.battery} onChange={e => onSettings({ battery: e.target.checked })} />
+        </label>
+        <div className="field">
+          <label title="Sverige har fyra elområden med olika pris. Valt efter adressen.">Elområde</label>
+          <Segmented options={ZONES.map(z => ({ v: z.v, label: z.label }))} value={settings.zone} onChange={zone => onSettings({ zone })} />
+        </div>
 
-          <div className="field">
-            <label>Panelpaket</label>
-            <div className="tier-list">
-              {PANEL_TIERS.map(t => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className={'tier-btn' + (t.id === tierId ? ' on' : '')}
-                  onClick={() => onTier(t.id)}
-                >
-                  <b>{t.name}</b>
-                  <span>{t.note}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="field">
-            <div className="field-row">
-              <label>Husets årsförbrukning</label>
-              <b>{n0(consumptionKwh)} kWh/år</b>
-            </div>
-            <input
-              type="range"
-              className="slider"
-              min={5000}
-              max={35000}
-              step={1000}
-              value={consumptionKwh}
-              onChange={e => onConsumption(Number(e.target.value))}
-            />
-          </div>
-
-          <label className="toggle-row">
-            <div>
-              <b>Lägg till hemmabatteri (10 kWh)</b>
-              <span>Ökar egenanvändningen & kapar kvällstoppar (50% Grön Teknik)</span>
-            </div>
-            <input type="checkbox" checked={battery} onChange={e => onBattery(e.target.checked)} />
-          </label>
-
+        {activePanels > 0 && (
           <div className="econ-table">
-            <div><span>Investering efter Grön Teknik</span><b>{n0(econ.netCostSek)} kr</b></div>
-            <div className="sub-row"><span>varav skatteavdrag Grön Teknik</span><span>−{n0(econ.gronTeknikSek)} kr</span></div>
-            <div><span>Egenanvänd el ({Math.round(econ.selfConsumption * 100)}% · {n0(econ.selfKwh)} kWh)</span><b>+{n0(econ.selfSavingsSek)} kr/år</b></div>
-            <div><span>Såld överskottsel ({n0(econ.exportKwh)} kWh)</span><b>+{n0(econ.exportRevenueSek)} kr/år</b></div>
-            <div className="total-row"><span>Total besparing & intäkt</span><b>{n0(econ.annualValueSek)} kr/år</b></div>
-            <div><span>Återbetalningstid</span><b>{econ.paybackYears > 0 ? `${n1(econ.paybackYears)} år` : '—'}</b></div>
-            <div><span>Nettovinst på 25 år</span><b className={econ.profit25ySek > 0 ? 'pos' : ''}>{econ.profit25ySek > 0 ? '+' : ''}{n0(econ.profit25ySek)} kr</b></div>
+            <div><span>Pris för anläggningen</span><b>{n0(econ.grossCostSek)} kr</b></div>
+            <div><span title="Skattereduktion för grön teknik: 15 % på solceller, 50 % på batteri">Skatteavdrag, grön teknik</span><b>−{n0(econ.gronTeknikSek)} kr</b></div>
+            <div className="total-row"><span>Du betalar</span><b>{n0(econ.netCostSek)} kr</b></div>
+            <div className="gap"><span>El du använder själv ({Math.round(econ.selfConsumption * 100)} %)</span><b>+{n0(econ.selfSavingsSek)} kr/år</b></div>
+            <div><span>El du säljer ({n0(econ.exportKwh)} kWh)</span><b>+{n0(econ.exportRevenueSek)} kr/år</b></div>
+            <div className="total-row"><span>Värde per år</span><b>{n0(econ.annualValueSek)} kr</b></div>
           </div>
-        </div>
-      )}
-
-      {tab === 'sides' && (
-        <div className="tab-body">
-          <ul className="sides">
-            {sides.map(sd => {
-              const activeOnSide = sd.panels.filter(p => !disabledPanels.has(p.id)).length;
-              const hasPanels = sd.panels.length > 0;
-              const on = activeOnSide > 0;
-              return (
-                <li key={sd.id} className={!on && hasPanels ? 'muted-side' : ''}>
-                  <div className="row">
-                    <label className="side-check">
-                      {hasPanels && <input type="checkbox" checked={on} onChange={() => onToggleSide(sd)} />}
-                      <span className="name">
-                        <i style={{ background: rgb(sd.kwhM2) }} />
-                        {sd.tilt < 6 ? 'Platt tak' : `${dir(sd.azimuth)} ${Math.round(sd.tilt)}°`}
-                      </span>
-                    </label>
-                    <span className="val">{n0(sd.kwhM2)} <small>kWh/m²</small></span>
-                  </div>
-                  <div className="side-meta">
-                    <span>{n0(sd.area)} m² · {Math.round(sd.shade * 100)}% skugga</span>
-                    <span>~{n0(sd.captureOre[zone] ?? 0)} öre/kWh</span>
-                    <b>{hasPanels ? `${activeOnSide}/${sd.panels.length} pan.` : 'För lite sol'}</b>
-                  </div>
-                  <div className="track"><i style={{ width: `${Math.min(100, (sd.kwhM2 / r.ideal) * 100)}%`, background: rgb(sd.kwhM2) }} /></div>
-                </li>
-              );
-            })}
-          </ul>
-          {layout && disabledPanels.size !== layout.defaultDisabled.length && (
-            <button type="button" className="btn ghost full" onClick={onResetPanels}>
-              Återställ standardutläggning ({layout.defaultCount} paneler)
-            </button>
-          )}
-        </div>
-      )}
+        )}
+      </Section>
 
       <details>
         <summary>Så räknar Soltak</summary>
         <p>
-          Takets lutning, väderstreck samt alla träd och grannhus hämtas från Lantmäteriets 1 m laserdata.
-          Solen spåras timme för timme under hela året mot SMHI STRÅNG ({r.years[0]}–{r.years[1]}, {n0(r.placeSunHours)} soltimmar/år här)
-          med skuggor från omgivningen (150 m) och terränghorisont (20 km). Elvärdet viktas timme för timme mot historiska
-          spotpriser i {zone} (Nord Pool), elöverföring, energiskatt och Grön Teknik (15% solceller / 50% batteri).
-          Uppskattning — inte en bindande offert.
+          Takets lutning och väderstreck samt träd och grannhus kommer från Lantmäteriets laserdata med 1 m upplösning.
+          Solen följs timme för timme mot SMHI:s mätningar {r.years[0]}–{r.years[1]} ({n0(r.placeSunHours)} soltimmar per år här),
+          med skuggor från allt inom 150 m och från terrängen upp till 20 km bort.
+        </p>
+        <p>
+          Värdet räknas mot historiska timpriser i {settings.zone}, plus elöverföring och energiskatt för den el du använder själv.
+          Spannet i återbetalningstid visar vad som händer om elen blir 15 % mer eller mindre värd än beräknat.
+          Minskar utsläppen med cirka {n0(econ.co2KgPerYear)} kg CO₂ per år. En uppskattning — inte en offert.
         </p>
       </details>
     </>
+  );
+}
+
+/** Where the shadows fall: pick a month and drag (or play) the day. */
+function ShadowCheck({ r, sun, onSun }: { r: SolarResult; sun: SunTime; onSun: (t: SunTime) => void }) {
+  const [playing, setPlaying] = useState(false);
+  // sunrise and sunset that month, to the quarter hour
+  const [rise, set] = useMemo(() => {
+    let a = -1, b = -1;
+    for (let h = 0; h <= 24; h += 0.25) {
+      if (sunPosition(r.lat, r.lon, instantAt(r.lat, r.lon, sun.month, h)).elevation <= 0) continue;
+      if (a < 0) a = h;
+      b = h;
+    }
+    if (a < 0) return [12, 12]; // polar night
+    return [a, b];
+  }, [r.lat, r.lon, sun.month]);
+  const up = sunPosition(r.lat, r.lon, instantAt(r.lat, r.lon, sun.month, sun.hour)).elevation > 0;
+  const live = useRef(sun);
+  live.current = sun;
+
+  useEffect(() => {
+    if (!playing) return;
+    const from = live.current.hour >= set - 0.3 || live.current.hour < rise ? rise : live.current.hour, t0 = performance.now();
+    let raf = requestAnimationFrame(function tick(now) {
+      const h = from + (now - t0) / 9000 * (set - rise);
+      if (h >= set) { onSun({ month: live.current.month, hour: set }); setPlaying(false); return; }
+      if (Math.abs(h - live.current.hour) >= 0.05) onSun({ month: live.current.month, hour: h });
+      raf = requestAnimationFrame(tick);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [playing, rise, set, onSun]);
+
+  return (
+    <Section title="Skuggor på taket" aside={<span className="aside-num"><b>{MONTHS_LONG[sun.month - 1]}</b> kl {clock(sun.hour)}{!up && ' · solen är nere'}</span>}>
+      <div className="months" role="radiogroup" aria-label="Månad">
+        {MONTHS_SV.map((m, i) => (
+          <button key={m} type="button" role="radio" aria-checked={sun.month === i + 1} className={sun.month === i + 1 ? 'on' : ''} onClick={() => onSun({ month: i + 1, hour: sun.hour })}>{m.slice(0, 1)}</button>
+        ))}
+      </div>
+      <div className="day">
+        <button type="button" className="play" onClick={() => setPlaying(v => !v)} aria-label={playing ? 'Pausa' : 'Spela upp dagen'} title={playing ? 'Pausa' : 'Spela upp dagen'}>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden>{playing ? <path d="M6 4h4v16H6zM14 4h4v16h-4z" /> : <path d="M7 4l13 8-13 8z" />}</svg>
+        </button>
+        <input type="range" className="slider" min={3} max={23} step={0.25} value={sun.hour} aria-label="Klockslag" onChange={e => { setPlaying(false); onSun({ month: sun.month, hour: Number(e.target.value) }); }} />
+      </div>
+      <p className="hint">Se när träd och grannhus skuggar taket. Solen är uppe {clock(rise)}–{clock(set)} i {MONTHS_LONG[sun.month - 1]}.</p>
+    </Section>
   );
 }

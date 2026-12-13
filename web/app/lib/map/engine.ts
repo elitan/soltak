@@ -6,7 +6,7 @@ import { LocalProjection, inPoly, pick, polygons, rand, segDist, toXY, type OsmD
 import type { Elevation, Imagery, LaserTrees, Surface } from './sources';
 import { measureRoof, obb, polyArea, roofGeometry, roofSpec } from './roofs';
 import { Post, SkyDome, fitShadow, groundMaterial, skyDirection } from './look';
-import { instant, sunPosition } from './sun';
+import { instantAt, sunPosition } from './sun';
 import { heat, type Facet, type SolarCtx, type SolarResult } from './solar';
 import { PANEL, layoutPanels, type Rect } from './panels';
 import { Forest, type TreeSpec } from './forest';
@@ -165,7 +165,7 @@ function panelTexture(allBlack = false) {
 
 /** One individual clickable panel mesh, slightly above the roof. */
 function makeSinglePanelMesh(
-  corners: THREE.Vector3[], n: THREE.Vector3, sideways: boolean, panelId: number,
+  corners: THREE.Vector3[], n: THREE.Vector3, sideways: boolean, panelId: number, sideId: number,
   mat: THREE.Material,
 ) {
   const lift = 0.14;
@@ -181,6 +181,7 @@ function makeSinglePanelMesh(
   m.castShadow = true;
   m.renderOrder = 6;
   m.userData.panelId = panelId;
+  m.userData.sideId = sideId;
   return m;
 }
 
@@ -201,12 +202,26 @@ export class MapEngine {
   onUserInteract?: () => void;
   /** Clicking a building selects it for solar analysis. */
   onSolarPick?: (b: { p: Poly; name: string; kind: string }) => void;
-  /** Clicking an individual solar panel on the active roof toggles it on/off. */
-  onPanelToggle?: (panelId: number) => void;
+  /**
+   * A panel on the active roof was clicked (`first`) or dragged over while the mouse is held: it should be
+   * turned `on` or off. A drag turns every panel it crosses the way the first one went.
+   */
+  onPanelPaint?: (panelId: number, on: boolean, first: boolean) => void;
+  /** The roof side of the active roof under the pointer changed (null: none). */
+  onSideHover?: (sideId: number | null) => void;
   private solarMode = true;
   private solarMesh: THREE.Group | null = null;
   private panelMeshes = new Map<number, THREE.Mesh>();
   private blockedPanels = new Set<number>();
+  private disabled = new Set<number>();
+  private panelsVisible = true;
+  private paint: { on: boolean; seen: Set<number> } | null = null;
+  private paintDone = false;
+  private sideMeshes = new Map<number, THREE.Mesh>();
+  private sideAnchors = new Map<number, { at: THREE.Vector3; n: THREE.Vector3 }>();
+  private sideGlow: THREE.Mesh | null = null;
+  private hoverSide: number | null = null;
+  private insets: [number, number] = [0, 0];
   private activePanelMat: THREE.MeshStandardMaterial | null = null;
   private offPanelMat: THREE.MeshBasicMaterial | null = null;
   private blockedPanelMat: THREE.MeshBasicMaterial | null = null;
@@ -277,23 +292,38 @@ export class MapEngine {
   private lightDir = new THREE.Vector3(0, 1, 0);
   private place: [number, number] = [56, 14];
   private sunHour = 13;
+  private sunMonth = 6;
   private lightDirty = false;
   private lastSky = new THREE.Vector3(9, 9, 9);
 
-  /** Local clock hour (summer daylight) for real-time 3D shadow inspection. */
-  setSunHour(hour: number) {
+  /** Month (1–12) and local clock hour the scene is lit for: where the shadows fall on the roof then. */
+  setSunTime(month: number, hour: number) {
+    this.sunMonth = month;
     this.sunHour = hour;
     this.lightDirty = true;
+  }
+
+  /**
+   * Screen space covered by the UI on the right and at the bottom (px): the view centre moves to the middle
+   * of what is left, so a roof flown to is not hidden behind the panel.
+   */
+  setInsets(right: number, bottom: number) {
+    this.insets = [right, bottom];
+    this.applyInsets();
+  }
+  private applyInsets(on = true) {
+    const { clientWidth: w, clientHeight: h } = this.dom.container, [r, b] = this.insets;
+    if (on && (r || b)) this.camera.setViewOffset(w, h, r / 2, b / 2, w, h); else this.camera.clearViewOffset();
   }
 
   /** Clear daylight sun, sky, ambient light and haze for the current place and hour. */
   private applyLight() {
     this.lightDirty = false;
     const [lat, lon] = this.place;
-    const { elevation: e, azimuth: az } = sunPosition(lat, lon, instant(lat, lon, 'summer', this.sunHour));
+    const { elevation: e, azimuth: az } = sunPosition(lat, lon, instantAt(lat, lon, this.sunMonth, this.sunHour));
     const ss = THREE.MathUtils.smoothstep;
     const day = ss(e, -4, 10);
-    this.lightDir.copy(skyDirection(Math.max(e, 8), az));
+    this.lightDir.copy(skyDirection(Math.max(e, 5), az));
     this.sun.intensity = 3.2 * Math.max(0.25, ss(e, -2, 8));
     this.sun.color.set(0xffb470).lerp(new THREE.Color(0xfff4e4), ss(e, 4, 28));
     this.post.setGlow(0);
@@ -301,7 +331,7 @@ export class MapEngine {
     this.hemi.color.set(0x8aa4c4).lerp(new THREE.Color(0xdfeaf5), day);
     this.hemi.groundColor.set(0x4a5442).lerp(new THREE.Color(0x6b7a52), day);
     this.renderer.toneMappingExposure = 0.8;
-    this.scene.environmentIntensity = 0.22;
+    this.scene.environmentIntensity = 0.22 + 0.2 * (1 - ss(e, 8, 30)); // a low sun leaves most in shadow: more sky light
     const fog = (this.scene.fog as THREE.Fog).color;
     fog.set(0xc4d3de).lerp(new THREE.Color(0xd8b89a), (1 - ss(e, 4, 16)) * day);
     const skyDir = skyDirection(Math.max(e, 2), az);
@@ -329,6 +359,7 @@ export class MapEngine {
     const { clientWidth: w, clientHeight: h } = this.dom.container;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.applyInsets();
     this.renderer.setSize(w, h);
     this.post.setSize(w, h);
   };
@@ -368,29 +399,14 @@ export class MapEngine {
     const len = THREE.MathUtils.clamp(off.length(), this.controls.minDistance, this.controls.maxDistance);
     this.flyTo(this.controls.target.clone().add(off.setLength(len)), this.controls.target.clone(), 350);
   }
-  /** Fly to a lat/lon on the current map, looking at it from `dist` meters away. */
-  focus(lat: number, lon: number, dist = 120) {
-    const ctx = this.treeCtx;
-    if (!ctx) return;
-    const [x, y] = ctx.P.proj(lat, lon), h = ctx.H(x, y);
-    const target = new THREE.Vector3(x, h, -y);
-    this.flyTo(target.clone().add(new THREE.Vector3(dist * 0.45, dist * 0.6, dist * 0.65)), target, 1200);
-  }
-  /** Fixed camera views for visual comparison while developing: [lat, lon, distance, height factor]. */
-  debugView(lat: number, lon: number, dist: number, heightK = 0.6, yaw = 0.6) {
-    const ctx = this.treeCtx;
-    if (!ctx) return;
-    const [x, y] = ctx.P.proj(lat, lon), h = ctx.H(x, y);
-    const target = new THREE.Vector3(x, h + 2, -y);
-    this.fly = null;
-    this.controls.target.copy(target);
-    this.camera.position.copy(target).add(new THREE.Vector3(Math.sin(yaw) * dist, dist * heightK, Math.cos(yaw) * dist));
-    this.camera.lookAt(target);
-  }
   home() { if (this.homeView) this.flyTo(this.homeView.pos.clone(), this.homeView.target.clone(), 1200); }
-  screenshot() {
+  /** The current view as an image, centred in the whole window (as if no UI covered it). */
+  screenshot(type: 'image/png' | 'image/jpeg' = 'image/png') {
+    this.applyInsets(false);
     this.post.render();
-    return this.renderer.domElement.toDataURL('image/png');
+    const url = this.renderer.domElement.toDataURL(type, 0.9);
+    this.applyInsets();
+    return url;
   }
 
   // ---------- build ----------
@@ -767,22 +783,30 @@ export class MapEngine {
   }
   // ---------- roof & panel clicking ----------
 
-  /** Find a building near the searched address center (within `maxDist` m), for auto-analyzing on search. */
-  pickCenterBuilding(maxDist = 28): { p: Poly; name: string; kind: string } | null {
+  /** The building at a point (local map metres), or the closest one within `maxDist` m: the house at a searched address. */
+  pickBuildingNear(x: number, y: number, maxDist = 28): { p: Poly; name: string; kind: string } | null {
     for (const b of this.named.buildings) {
-      if (inPoly(0, 0, b.p)) return { p: b.p, name: b.name, kind: b.kind };
+      if (inPoly(x, y, b.p)) return { p: b.p, name: b.name, kind: b.kind };
     }
     let best: (typeof this.named.buildings)[number] | null = null, bd = maxDist;
     for (const b of this.named.buildings) {
-      const d = segDist(0, 0, b.p.outer);
+      const d = segDist(x, y, b.p.outer);
       if (d < bd) { bd = d; best = b; }
     }
     return best ? { p: best.p, name: best.name, kind: best.kind } : null;
   }
 
+  /** The roof side of the selected roof under the pointer (its heat-map face or a panel on it). */
+  private sideAt(e: PointerEvent): number | null {
+    if (!this.sideMeshes.size) return null;
+    this.rayAt(e);
+    const hit = this.ray.intersectObjects([...this.sideMeshes.values()], false)[0];
+    return hit && typeof hit.object.userData.sideId === 'number' ? hit.object.userData.sideId : null;
+  }
+
   /** Hit-test rendered solar panels on the currently selected roof. */
   private panelAt(e: PointerEvent): number | null {
-    if (!this.panelMeshes.size) return null;
+    if (!this.panelMeshes.size || !this.panelsVisible) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.ndc.set((e.clientX - rect.left) / rect.width * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     this.ray.setFromCamera(this.ndc, this.camera);
@@ -792,10 +816,11 @@ export class MapEngine {
 
   private onClick = (e: PointerEvent) => {
     const d = this.downAt; this.downAt = null;
+    if (this.paintDone) { this.paintDone = false; return; } // the press already switched panels (onDown)
     if (!d || e.button !== 0 || Math.hypot(e.clientX - d[0], e.clientY - d[1]) > 6) return;
     const pid = this.panelAt(e);
     if (pid !== null) {
-      this.onPanelToggle?.(pid);
+      this.onPanelPaint?.(pid, this.disabled.has(pid), true);
       return;
     }
     if (this.solarMode && this.solarCtx?.surface) {
@@ -944,7 +969,12 @@ export class MapEngine {
       geo.computeVertexNormals();
       const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: new THREE.Color(r0 * shade, g0 * shade, b0 * shade), side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
       mesh.renderOrder = 5;
+      mesh.userData.sideId = k;
       group.add(mesh);
+      this.sideMeshes.set(k, mesh);
+      const mid = new THREE.Vector3();
+      for (let i = 0; i < pos.length; i += 3) mid.add(a.set(pos[i], pos[i + 1], pos[i + 2]));
+      this.sideAnchors.set(k, { at: mid.multiplyScalar(3 / pos.length).addScaledVector(sd.n, 0.6), n: sd.n.clone() });
     });
 
     // solar panels on each side, where they fit and get enough sun
@@ -1064,7 +1094,7 @@ export class MapEngine {
         }
         const mesh = makeSinglePanelMesh(
           [at(rc.u, rc.v), at(rc.u + rc.w, rc.v), at(rc.u + rc.w, rc.v + rc.h), at(rc.u, rc.v + rc.h)],
-          sd.n, rc.w > rc.h, pid, blocked ? blockedMat : activeMat,
+          sd.n, rc.w > rc.h, pid, k, blocked ? blockedMat : activeMat,
         );
         if (blocked) mesh.castShadow = false;
         this.panelMeshes.set(pid, mesh);
@@ -1092,6 +1122,8 @@ export class MapEngine {
     shell.geometry.dispose(); (shell.material as THREE.Material).dispose();
     this.world.add(group);
     this.solarMesh = group;
+    this.disabled = new Set(defaultDisabled);
+    this.panelsVisible = true;
     layoutSides.sort((x, y) => y.kwhM2 - x.kwhM2);
     return {
       sides: layoutSides,
@@ -1110,6 +1142,7 @@ export class MapEngine {
       this.activePanelMat.map = tex;
       this.activePanelMat.needsUpdate = true;
     }
+    this.disabled = new Set(disabled);
     for (const [id, mesh] of this.panelMeshes) {
       const off = disabled.has(id);
       mesh.material = off ? (this.blockedPanels.has(id) ? this.blockedPanelMat : this.offPanelMat) : this.activePanelMat;
@@ -1117,8 +1150,51 @@ export class MapEngine {
     }
   }
 
+  /** Show the panels (default) or hide them so the sun map on the roof is seen whole. */
+  setPanelsVisible(on: boolean) {
+    this.panelsVisible = on;
+    for (const m of this.panelMeshes.values()) m.visible = on;
+  }
+
+  /** Light up one side of the selected roof (the one pointed at in the list or on the roof). */
+  highlightSide(id: number | null) {
+    if (this.sideGlow) {
+      this.sideGlow.removeFromParent();
+      (this.sideGlow.material as THREE.Material).dispose();
+      this.sideGlow = null;
+    }
+    const mesh = id === null ? null : this.sideMeshes.get(id);
+    if (!mesh || !this.solarMesh) return;
+    const glow = this.sideGlow = new THREE.Mesh(mesh.geometry, new THREE.MeshBasicMaterial({
+      color: '#fff3c4', transparent: true, opacity: 0.42, depthWrite: false, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -8, polygonOffsetUnits: -8,
+    }));
+    glow.renderOrder = 7;
+    this.solarMesh.add(glow);
+  }
+
+  /**
+   * Where a side of the selected roof is on screen (CSS px in the window), for a label on it. Null when it
+   * faces away, is off screen or the camera is too far for a label to make sense.
+   */
+  sideScreen(id: number): { x: number; y: number } | null {
+    const s = this.sideAnchors.get(id);
+    if (!s) return null;
+    const toCam = this.camera.position.clone().sub(s.at), dist = toCam.length();
+    if (dist > 260 || toCam.dot(s.n) / dist < 0.12) return null;
+    const v = s.at.clone().project(this.camera);
+    if (v.z > 1 || Math.abs(v.x) > 1 || Math.abs(v.y) > 1) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    return { x: rect.left + (v.x + 1) / 2 * rect.width, y: rect.top + (1 - v.y) / 2 * rect.height };
+  }
+
   clearSolar() {
     if (!this.solarMesh) return;
+    this.highlightSide(null);
+    this.sideMeshes.clear();
+    this.sideAnchors.clear();
+    this.disabled.clear();
+    if (this.hoverSide !== null) { this.hoverSide = null; this.onSideHover?.(null); }
     this.solarMesh.removeFromParent();
     this.solarMesh.traverse(o => { const m = o as THREE.Mesh; m.geometry?.dispose(); });
     this.activePanelMat?.dispose();
@@ -1178,6 +1254,14 @@ export class MapEngine {
     this.downAt = [e.clientX, e.clientY];
     if (e.button !== 0 || e.pointerType === 'touch') return;
     this.glide.set(0, 0, 0);
+    // pressing a panel switches it; dragging on switches every panel crossed the same way
+    const pid = this.panelAt(e);
+    if (pid !== null) {
+      this.paint = { on: this.disabled.has(pid), seen: new Set([pid]) };
+      this.onPanelPaint?.(pid, this.paint.on, true);
+      this.renderer.domElement.setPointerCapture(e.pointerId);
+      return;
+    }
     let p: THREE.Vector3 | null = null;
     if (this.groundAt(e)) p = this.hit.clone();
     else {
@@ -1192,6 +1276,11 @@ export class MapEngine {
   };
 
   private onDrag = (e: PointerEvent) => {
+    if (this.paint) {
+      const pid = this.panelAt(e);
+      if (pid !== null && !this.paint.seen.has(pid)) { this.paint.seen.add(pid); this.onPanelPaint?.(pid, this.paint.on, false); }
+      return;
+    }
     const g = this.grab;
     if (!g || e.pointerId !== g.id) return;
     if (!g.moved) {
@@ -1218,6 +1307,12 @@ export class MapEngine {
   };
 
   private onDragEnd = (e: PointerEvent) => {
+    if (this.paint) {
+      this.paint = null;
+      this.paintDone = e.type === 'pointerup';
+      if (this.renderer.domElement.hasPointerCapture(e.pointerId)) this.renderer.domElement.releasePointerCapture(e.pointerId);
+      return;
+    }
     const g = this.grab;
     if (!g || e.pointerId !== g.id) return;
     this.grab = null;
@@ -1333,9 +1428,11 @@ export class MapEngine {
       cancelAnimationFrame(this.tipRaf);
       this.tipRaf = requestAnimationFrame(() => {
         const pid = this.panelAt(e);
-        if (pid !== null) {
+        const sid = pid !== null ? (this.panelMeshes.get(pid)?.userData.sideId as number ?? null) : this.sideAt(e);
+        if (sid !== this.hoverSide) { this.hoverSide = sid; this.onSideHover?.(sid); }
+        if (pid !== null || sid !== null) {
           this.setHover(null);
-          this.renderer.domElement.style.cursor = 'pointer';
+          this.renderer.domElement.style.cursor = pid !== null ? 'pointer' : '';
           return;
         }
         const b = this.buildingAt(e);

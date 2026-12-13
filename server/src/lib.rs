@@ -27,5 +27,8 @@ pub fn build() -> App<AppState> {
         .routes(features::lm::routes())
         .jobs(features::lm::jobs())
         .cron(features::lm::cron())
+        .rpc(features::reports::rpc())
+        .jobs(features::reports::jobs())
+        .cron(features::reports::cron())
     // northstack:features (new features are registered above this line)
 }

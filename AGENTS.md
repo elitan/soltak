@@ -1,13 +1,17 @@
 # AGENTS.md
 
-## This app: Hometown
+## This app: Soltak
 
-A 3D map of any place, built in the browser from open data (`web/app/lib/map/`, three.js, no
-framework code). The Rust server only does what the browser can't: Lantmäteriet (Sweden) downloads
-that need a login, and the heavy processing of their data, cached per area in `area_cache`:
+Solar analysis for Swedish roofs, in Swedish: search an address, see the roof in 3D with panels laid
+out on it, and what they produce and earn. The 3D map and the sun calculation run in the browser from
+open data (`web/app/lib/map/`, three.js, no framework code; `web/app/components/Hometown.tsx` is the
+app). The Rust server only does what the browser can't: Lantmäteriet (Sweden) downloads that need a
+login and the heavy processing of their data, cached per area in `area_cache`, and saved analyses:
 
 - `lm.status`, `lm.trees` (RPC) and `POST /api/lm/dtm`, `POST /api/lm/surface` (raw binary grids,
   geometry in the `X-Grid` header) in `server/src/features/lm/`.
+- `reports.create`, `reports.get` (RPC) in `server/src/features/reports/`: a saved analysis behind a
+  link, `/rapport/<id>` (`web/app/rapport/[id]/page.tsx`, config shape in `web/app/lib/report.ts`).
 - `LM_USER` / `LM_PASS` in `.env` hold a private Geotorget login. Never print, log or commit them.
 - Look at changes in the browser: `just dev`, then http://localhost:5173 (`window.hometown` is the
   engine in development).
@@ -58,7 +62,8 @@ server/
   src/db/schema.rs      GENERATED from the database (also server/sqlx.toml)
   src/lib.rs            build(): registers every feature
   src/state.rs          AppState (db pool, HTTP client, Lantmäteriet login, per-area locks)
-  src/features/lm/      the one backend feature: types.rs, db.rs, procedures.rs, routes.rs, ...
+  src/features/lm/      Lantmäteriet data: types.rs, db.rs, procedures.rs, routes.rs, ...
+  src/features/reports/ saved analyses
 web/
   app/                  pages: folders are URLs (page.tsx, layout.tsx, not-found.tsx, error.tsx)
   app/components/       React UI around the map
@@ -90,4 +95,5 @@ web/
 - A page is a default export in `web/app/<path>/page.tsx` that gets `{ params, searchParams }`.
 - Data: `api.ns.proc.useQuery(input)` (suspends, never undefined), `useMutation()`, or
   `call("ns.proc", input)` outside React. Navigation: plain `<a href>`, or `navigate(...)`.
-- The map keeps its place in the URL hash (`#Mala, Hässleholm`) and handles it itself.
+- The map keeps its place in the URL hash (`#Storgatan 1, Lund@55.70470,13.19100`) and handles it
+  itself; without a hash, `/` is the start screen.

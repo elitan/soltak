@@ -2,3 +2,4 @@
 //! `cron()` and `routes()`, which are registered in `crate::build`.
 
 pub mod lm;
+pub mod reports;

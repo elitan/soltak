@@ -19,3 +19,20 @@ pub struct AreaCache {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub used_at: Option<chrono::DateTime<chrono::Utc>>,
 }
+
+/// A saved roof analysis, opened again from its link (/rapport/<id>).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    /// Short random id, the last part of the link.
+    pub id: String,
+    /// The address as the user searched it.
+    pub address: String,
+    /// Map centre, WGS84 degrees.
+    pub lat: f64,
+    pub lon: f64,
+    /// The chosen building, panels and economy settings, plus the key numbers when it was saved
+    /// (written and read by the web app: `ReportConfig` in web/app/lib/report.ts).
+    pub config: serde_json::Value,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
