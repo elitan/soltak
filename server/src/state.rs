@@ -26,7 +26,7 @@ impl AppState {
             _ => None,
         };
         let http = reqwest::Client::builder()
-            .user_agent("hometown-map")
+            .user_agent("soltak")
             .pool_max_idle_per_host(32)
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(60))

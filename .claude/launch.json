@@ -1,6 +1,6 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "hometown", "runtimeExecutable": "just", "runtimeArgs": ["dev"], "url": "http://localhost:5173" }
+    { "name": "soltak", "runtimeExecutable": "just", "runtimeArgs": ["dev"], "url": "http://localhost:5173" }
   ]
 }
