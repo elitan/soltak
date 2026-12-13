@@ -78,10 +78,17 @@ export type PanelTier = {
   note: string;
 };
 
+/**
+ * Turnkey prices are estimates set against Swedish price guides for 2026 (a 10 kW system is usually quoted
+ * at 120 000–200 000 kr, about 150 000 kr): 5 kW ≈ 92 500 kr, 10 kW ≈ 150 000 kr, 15 kW ≈ 207 500 kr for the
+ * standard panel. Not from real quotes.
+ */
+const SOLAR_BASE_SEK = 35000;      // fast del: växelriktare, ställning, el, projektering
+
 export const PANEL_TIERS: readonly PanelTier[] = [
-  { id: 'standard', name: 'Standard 430 W', watts: 430, efficiency: 0.220, sekPerKwp: 14500, note: 'Prisvärd standardmodul' },
-  { id: 'allblack', name: 'Helsvart 440 W', watts: 440, efficiency: 0.225, sekPerKwp: 15800, note: 'Snygg helsvart design' },
-  { id: 'premium', name: 'Högeffekt 460 W', watts: 460, efficiency: 0.236, sekPerKwp: 17400, note: 'Maximal effekt per m²' },
+  { id: 'standard', name: 'Standard 430 W', watts: 430, efficiency: 0.220, sekPerKwp: 11500, note: 'Prisvärd standardmodul' },
+  { id: 'allblack', name: 'Helsvart 440 W', watts: 440, efficiency: 0.225, sekPerKwp: 12500, note: 'Snygg helsvart design' },
+  { id: 'premium', name: 'Högeffekt 460 W', watts: 460, efficiency: 0.236, sekPerKwp: 14000, note: 'Maximal effekt per m²' },
 ];
 
 export type EconomicsInput = {
@@ -140,7 +147,7 @@ const ENERGY_TAX_KR = 0.54;        // energiskatt inkl. moms
 const GRID_BENEFIT_KR = 0.07;      // nätnytta ersättning vid försäljning
 const GRON_TEKNIK_SOLAR = 0.15;    // 15% skattereduktion för solceller (fr.o.m. juli 2025)
 const GRON_TEKNIK_BATTERY = 0.50;  // 50% skattereduktion för batteri
-const BATTERY_GROSS_SEK = 65000;   // 10 kWh hemmabatteri inkl. installation
+const BATTERY_GROSS_SEK = 100000;  // 10 kWh hemmabatteri inkl. installation (prisguider 2026: 70 000–170 000 kr)
 
 /** Compute Swedish homeowner & installer economics from hourly-weighted solar production. */
 export function computeEconomics(inp: EconomicsInput): EconomicsResult {
@@ -161,7 +168,7 @@ export function computeEconomics(inp: EconomicsInput): EconomicsResult {
   }
 
   // Fixed installation base + per-kWp turnkey cost (smaller systems cost more per kWp)
-  const solarGross = 22000 + kwp * inp.tier.sekPerKwp;
+  const solarGross = SOLAR_BASE_SEK + kwp * inp.tier.sekPerKwp;
   const batteryGross = inp.battery ? BATTERY_GROSS_SEK : 0;
   const grossCostSek = solarGross + batteryGross;
   // Grön Teknik applies to 97% of turnkey invoice (Schablonregel Skatteverket)
